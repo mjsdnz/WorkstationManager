@@ -97,12 +97,20 @@ internal sealed class Manager : Form
     private readonly ComboBox profiles = new ComboBox();
     private readonly ListView readiness = new ListView();
     private readonly Label projectState = new Label();
+    private readonly PluginEntry[] plugins = PluginCatalog.Create();
+    private readonly ListView pluginList = new ListView();
+    private readonly Label pluginHint = new Label();
+    private readonly PluginPreferences pluginPreferences = new PluginPreferences(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WorkstationManager", "plugins-v1.json"));
+    private Process ownedOllama;
+    private Button usePlugin;
+    private Button togglePlugin;
+    private Button installPlugin;
+    private Button sourcePlugin;
+    private Button stopPlugin;
     private ProjectReport report = new ProjectReport();
     private PackagePlan packagePlan;
     private readonly Dictionary<string, EnvironmentCheck> checks = new Dictionary<string, EnvironmentCheck>(StringComparer.OrdinalIgnoreCase);
-    private Button adaptButton;
-    private Button editorButton;
-    private Button ollamaButton;
     private Button toolsButton;
     private Button probeButton;
     private Button buildButton;
@@ -151,7 +159,8 @@ internal sealed class Manager : Form
         LoadProfiles();
         workspace.TextChanged += (_, __) => { LoadProfiles(); ResetReport(); };
         profiles.SelectedIndexChanged += (_, __) => ResetReport();
-        distros.SelectedIndexChanged += (_, __) => ResetReport();
+        distros.SelectedIndexChanged += (_, __) => { Plugin("ollama-wsl").Checked = false; ResetReport(); RenderPlugins(); };
+        RenderPlugins();
         UpdateStage();
         Shown += async (_, __) => await Run("读取发行版", RefreshList);
     }
@@ -192,14 +201,17 @@ internal sealed class Manager : Form
         stages.Dock = DockStyle.Fill;
         var initial = new TabPage("初始环境检查") { BackColor = Color.White };
         var adaptPage = new TabPage("项目与 AI 适配") { BackColor = Color.White };
+        var pluginPage = new TabPage("插件管理") { BackColor = Color.White };
         stages.TabPages.Add(initial);
         stages.TabPages.Add(adaptPage);
+        stages.TabPages.Add(pluginPage);
         stages.Selecting += (_, e) =>
         {
             if (e.TabPage == adaptPage && !CanAdapt()) e.Cancel = true;
         };
         stages.SelectedIndexChanged += (_, __) =>
-            panel.RowStyles[0].Height = stages.SelectedTab == adaptPage ? 405 : 175;
+            panel.RowStyles[0].Height = stages.SelectedTab == adaptPage ? 405 : stages.SelectedTab == pluginPage ? 325 : 175;
+        pluginPage.Controls.Add(PluginPanel());
         var setup = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Padding = new Padding(10) };
         setup.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         setup.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -244,14 +256,7 @@ internal sealed class Manager : Form
         testButton = Add(bar, "测试", "测试项目", () => RunProject("test"));
         planButton = Add(bar, "适配计划", "生成适配计划", PreviewPlan);
         applyButton = Add(bar, "应用工具计划", "应用工具适配", ApplyPlan);
-        adaptButton = Add(bar, "接入 Codex", "接入 Codex", Adapt);
-        adaptButton.FlatStyle = FlatStyle.Flat;
-        adaptButton.FlatAppearance.BorderSize = 0;
-        adaptButton.BackColor = Color.FromArgb(35, 85, 190);
-        adaptButton.ForeColor = Color.White;
-        ollamaButton = Add(bar, "启动 Ollama", "启动 Ollama", () => OpenTerminal(true));
         localAiButton = Add(bar, "检查本地 AI", "验证本地 AI", CheckLocalAi);
-        editorButton = Add(bar, "打开 VS Code", "打开 VS Code", OpenEditor);
         exportButton = Add(bar, "导出报告", "导出项目就绪报告", ExportReport);
         projectPanel.Controls.Add(bar, 0, 3);
         readiness.Dock = DockStyle.Fill;
@@ -274,6 +279,200 @@ internal sealed class Manager : Form
         output.AccessibleName = "操作结果";
         panel.Controls.Add(output, 0, 2);
         return panel;
+    }
+
+    private Control PluginPanel()
+    {
+        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10), RowCount = 3 };
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
+        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
+        pluginHint.Dock = DockStyle.Fill;
+        pluginHint.TextAlign = ContentAlignment.MiddleLeft;
+        panel.Controls.Add(pluginHint, 0, 0);
+        pluginList.Dock = DockStyle.Fill;
+        pluginList.View = View.Details;
+        pluginList.FullRowSelect = true;
+        pluginList.MultiSelect = false;
+        pluginList.HideSelection = false;
+        pluginList.AccessibleName = "可选插件";
+        pluginList.Columns.Add("插件", 140);
+        pluginList.Columns.Add("环境", 132);
+        pluginList.Columns.Add("检测状态", 145);
+        pluginList.Columns.Add("偏好", 80);
+        pluginList.SelectedIndexChanged += (_, __) => UpdatePluginActions();
+        panel.Controls.Add(pluginList, 0, 1);
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 4, 0, 0) };
+        Add(actions, "检测插件", "检测可选插件", RefreshPlugins);
+        usePlugin = Add(actions, "使用", "使用插件", UsePlugin);
+        stopPlugin = Add(actions, "停止服务", "停止本次启动的 Ollama", StopPlugin);
+        togglePlugin = Add(actions, "停用", "修改插件偏好", TogglePlugin);
+        installPlugin = Add(actions, "WinGet 安装", "安装可选插件", InstallPlugin);
+        sourcePlugin = Add(actions, "官方来源", "打开官方来源", OpenPluginSource);
+        panel.Controls.Add(actions, 0, 2);
+        return panel;
+    }
+
+    private PluginEntry SelectedPlugin() => pluginList.SelectedItems.Count == 0 ? null : (PluginEntry)pluginList.SelectedItems[0].Tag;
+    private PluginEntry Plugin(string id) => plugins.First(plugin => plugin.Id == id);
+
+    private void RenderPlugins()
+    {
+        var selected = SelectedPlugin()?.Id;
+        var distro = distros.SelectedItems.Count == 0 ? "未选发行版" : Current().Name;
+        pluginHint.Text = "可选能力 · 检测主机和所选 WSL。停用偏好仅影响本管理器。";
+        pluginList.BeginUpdate();
+        try
+        {
+            pluginList.Items.Clear();
+            foreach (var plugin in plugins)
+            {
+                var state = plugin.Id == "codex" && plugin.Installed && (report.Codex == "registered" || report.Codex == "already_registered")
+                    ? "项目已接入" : plugin.State;
+                if (plugin.Checked && plugin.ServiceVersion != null) state += " · " + plugin.ServiceVersion;
+                var scope = plugin.Id == "ollama-wsl" ? distro : plugin.Scope;
+                var row = new ListViewItem(new[] { plugin.Name, scope, state, pluginPreferences.Enabled(plugin.Id) ? "启用" : "停用" }) { Tag = plugin };
+                pluginList.Items.Add(row);
+                if (plugin.Id == selected) row.Selected = true;
+            }
+            if (pluginList.SelectedItems.Count == 0) pluginList.Items[0].Selected = true;
+        }
+        finally { pluginList.EndUpdate(); }
+        UpdatePluginActions();
+    }
+
+    private static bool IsActive(Process process) => process != null && !process.HasExited;
+
+    private void UpdatePluginActions()
+    {
+        if (usePlugin == null) return;
+        var plugin = SelectedPlugin();
+        var enabled = plugin != null && pluginPreferences.Enabled(plugin.Id);
+        var id = plugin?.Id;
+        usePlugin.Text = id == "codex" ? "接入项目" : id == "vscode" ? "打开项目" :
+            id == "ollama-windows" || id == "ollama-wsl" ? (plugin.ServiceVersion == null ? "启动服务" : "检查服务") : "使用";
+        togglePlugin.Text = enabled ? "停用" : "启用";
+        togglePlugin.Enabled = !busy && plugin != null;
+        sourcePlugin.Enabled = !busy && plugin != null;
+        installPlugin.Enabled = !busy && enabled && plugin?.Package != null && plugin.Checked && !plugin.Installed && plugin.ServiceVersion == null;
+        usePlugin.Enabled = !busy && enabled && (plugin?.Installed == true || plugin?.ServiceVersion != null) &&
+            (plugin.Id == "ollama-windows" || CanAdapt());
+        stopPlugin.Enabled = !busy && plugin?.Id == "ollama-windows" && IsActive(ownedOllama);
+    }
+
+    private async Task RefreshPlugins()
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var windows = Plugin("ollama-windows");
+        windows.Executable = PluginCatalog.WindowsExecutable("ollama.exe", Path.Combine(local, "Programs", "Ollama", "ollama.exe"));
+        windows.Installed = windows.Executable != null;
+        windows.ServiceVersion = await PluginCatalog.WindowsOllamaVersion();
+        windows.Checked = true;
+        var codex = Plugin("codex");
+        codex.Installed = PluginCatalog.HasCodex(local);
+        codex.Checked = true;
+        var editor = Plugin("vscode");
+        editor.Installed = PluginCatalog.WindowsExecutable("Code.exe",
+            Path.Combine(local, "Programs", "Microsoft VS Code", "Code.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft VS Code", "Code.exe")) != null;
+        editor.Checked = true;
+        var linux = Plugin("ollama-wsl");
+        linux.Checked = false;
+        linux.Installed = false;
+        linux.ServiceVersion = null;
+        if (distros.SelectedItems.Count > 0 && CanAdapt())
+        {
+            var distro = Current().Name;
+            try
+            {
+                var executable = await Wsl.InDistroWithTimeout(distro, 8, "sh", "-c", "command -v ollama");
+                linux.Installed = executable.ExitCode == 0;
+                var version = await Wsl.InDistroWithTimeout(distro, 8, "python3", "-B", "-c",
+                    LocalAiScript(), "--version");
+                if (version.ExitCode == 0)
+                {
+                    var fields = Workstation.Json.Deserialize<Dictionary<string, string>>(version.Output);
+                    if (fields != null && fields.TryGetValue("version", out var text) && !string.IsNullOrWhiteSpace(text))
+                        linux.ServiceVersion = text.Trim();
+                }
+                linux.Checked = true;
+            }
+            catch (TimeoutException) { Log("WSL 插件检测超时。"); }
+        }
+        else Log("完成所选发行版的初始检查后可检测 WSL 插件。");
+        Log("Ollama · Windows · " + windows.State + (windows.Installed && windows.ServiceVersion == null ? "，默认服务未响应" : ""));
+        if (linux.Checked) Log("Ollama · " + Current().Name + " · " + linux.State);
+        RenderPlugins();
+    }
+
+    private Task TogglePlugin()
+    {
+        var plugin = SelectedPlugin();
+        if (plugin == null) return Task.CompletedTask;
+        pluginPreferences.SetEnabled(plugin.Id, !pluginPreferences.Enabled(plugin.Id));
+        Log(plugin.Name + " · " + (pluginPreferences.Enabled(plugin.Id) ? "已在管理器启用" : "已在管理器停用"));
+        RenderPlugins();
+        return Task.CompletedTask;
+    }
+
+    private async Task UsePlugin()
+    {
+        var plugin = SelectedPlugin();
+        if (plugin == null || !pluginPreferences.Enabled(plugin.Id)) return;
+        switch (plugin.Id)
+        {
+            case "ollama-windows":
+                var detected = await PluginCatalog.WindowsOllamaVersion();
+                if (detected != null) { Log("Windows Ollama 服务可访问 · " + detected); break; }
+                if (plugin.Executable == null) throw new InvalidOperationException("请先安装并检测 Ollama。");
+                if (IsActive(ownedOllama)) { Log("Ollama 正在启动，请稍后检测。"); break; }
+                ownedOllama?.Dispose();
+                ownedOllama = PluginCatalog.StartWindowsOllama(plugin.Executable);
+                Log("已启动 Windows Ollama · 回环地址 127.0.0.1:11434");
+                await Task.Delay(500);
+                await RefreshPlugins();
+                break;
+            case "ollama-wsl":
+                if (plugin.ServiceVersion != null) { Log("WSL 可访问 Ollama 服务 · " + plugin.ServiceVersion); break; }
+                await OpenTerminal(true);
+                break;
+            case "codex": await Adapt(); RenderPlugins(); break;
+            case "vscode": await OpenEditor(); break;
+        }
+    }
+
+    private async Task StopPlugin()
+    {
+        if (!IsActive(ownedOllama) || !Confirm("停止本次由管理器启动的 Windows Ollama？运行中的请求会中断。")) return;
+        ownedOllama.Kill();
+        await Task.Run(() => ownedOllama.WaitForExit(5000));
+        if (ownedOllama.HasExited) { ownedOllama.Dispose(); ownedOllama = null; }
+        await RefreshPlugins();
+    }
+
+    private async Task InstallPlugin()
+    {
+        var plugin = SelectedPlugin();
+        if (plugin?.Package == null || plugin.Installed || !pluginPreferences.Enabled(plugin.Id)) return;
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var winget = PluginCatalog.WindowsExecutable("winget.exe", Path.Combine(local, "Microsoft", "WindowsApps", "winget.exe"));
+        if (winget == null) { Log("WinGet 不可用。可使用「官方来源」。"); return; }
+        if (!Confirm("从 WinGet 安装 " + plugin.Name + "？\n\nwinget install --id " + plugin.Package + " --exact --source winget")) return;
+        var start = Wsl.StartInfo(winget, new[] { "install", "--id", plugin.Package, "--exact", "--source", "winget" });
+        start.UseShellExecute = true;
+        using (var process = Process.Start(start))
+        {
+            await Task.Run(() => process.WaitForExit());
+            Log("WinGet · 退出码 " + process.ExitCode);
+        }
+        await RefreshPlugins();
+    }
+
+    private Task OpenPluginSource()
+    {
+        var plugin = SelectedPlugin();
+        if (plugin != null) Process.Start(new ProcessStartInfo(plugin.Source) { UseShellExecute = true })?.Dispose();
+        return Task.CompletedTask;
     }
 
     private Label Heading(string text)
@@ -350,9 +549,10 @@ internal sealed class Manager : Form
             AddResultRow("构建", report.Build);
             AddResultRow("测试", report.Test);
             var codex = report.Codex;
-            var state = codex == null ? "未验证" : codex == "already_registered" || codex == "registered" ? "已满足" :
+            var state = codex == null ? "未验证" : codex == "disabled" ? "已停用" : codex == "already_registered" || codex == "registered" ? "已满足" :
                 codex == "needs_registration" || codex == "no_profiles" ? "缺少" : "验证失败";
-            var evidence = codex == "no_profiles" ? "缺少可注册的构建预设" : codex == "needs_registration" ? "可通过「接入 Codex」添加" : codex;
+            var evidence = codex == "no_profiles" ? "缺少可注册的构建预设" : codex == "needs_registration" ? "可在插件管理中接入" :
+                codex == "disabled" ? "可在插件管理中启用" : codex;
             readiness.Items.Add(new ListViewItem(new[] { "Codex 接入", state, evidence ?? "等待项目检查" }));
             readiness.Items.Add(new ListViewItem(new[] { "本地 AI", report.LocalAi ?? "未验证", report.LocalAiEvidence ?? "等待推理检查" }));
         }
@@ -373,6 +573,12 @@ internal sealed class Manager : Form
         readiness.Items.Add(new ListViewItem(new[] { name, ProjectWorkflow.DescribeStatus(result), evidence }));
     }
 
+    private static string LocalAiScript()
+    {
+        using (var stream = typeof(Manager).Assembly.GetManifestResourceStream("local_ai_check.py"))
+        using (var reader = new StreamReader(stream)) return reader.ReadToEnd();
+    }
+
     private async Task CheckLocalAi()
     {
         if (!CanAdapt()) throw new InvalidOperationException("请先检查 WSL 环境。");
@@ -381,18 +587,29 @@ internal sealed class Manager : Form
         Log("本地 AI 检查 · " + distro);
         try
         {
-            string script;
-            using (var stream = typeof(Manager).Assembly.GetManifestResourceStream("local_ai_check.py"))
-            using (var reader = new StreamReader(stream)) script = reader.ReadToEnd();
-            var raw = (await Wsl.InDistroWithTimeout(distro, 75, "python3", "-B", "-c", script)).RequireSuccess();
+            var execution = new List<string> { "python3", "-B", "-c", LocalAiScript() };
+            if (!pluginPreferences.Enabled("ollama-wsl")) execution.Add("--cuda-only");
+            var raw = (await Wsl.InDistroWithTimeout(distro, 75, execution.ToArray())).RequireSuccess();
             var info = Workstation.Json.Deserialize<Dictionary<string, object>>(raw);
             var status = (string)info["status"];
-            report.LocalAi = status == "ok" ? "已满足" :
+            Log("WSL CUDA 设备 · " + (info["cuda_devices"] ?? "驱动库不可用"));
+            var backend = "WSL";
+            if ((status == "service_unavailable" || status == "no_local_model_loaded" || status == "disabled") && pluginPreferences.Enabled("ollama-windows"))
+            {
+                var windows = await PluginCatalog.CheckWindowsOllama();
+                if ((string)windows["status"] != "service_unavailable" || status == "disabled")
+                {
+                    info = windows;
+                    status = (string)info["status"];
+                    backend = "Windows";
+                }
+            }
+            report.LocalAi = status == "ok" ? "已满足" : status == "disabled" ? "已停用" :
                 status == "service_unavailable" || status == "no_local_model_loaded" ? "缺少" : "验证失败";
-            report.LocalAiEvidence = status == "service_unavailable" ? "Ollama 本地服务未响应" :
-                status == "no_local_model_loaded" ? "没有已加载的本地模型" : status;
+            report.LocalAiEvidence = status == "service_unavailable" ? "已启用的 Ollama 本地服务未响应，可在插件管理中启动" :
+                status == "no_local_model_loaded" ? backend + " 没有已加载的本地模型" :
+                status == "disabled" ? "两项 Ollama 插件均已停用" : backend + " · " + status;
             Log(report.LocalAiEvidence);
-            Log("CUDA 设备 · " + (info["cuda_devices"] ?? "驱动库不可用"));
             foreach (var item in new[] { "name", "digest", "context_length", "first_output_ms", "size_vram" })
                 if (info.TryGetValue(item, out var metric)) Log(item + " · " + metric);
         }
@@ -544,15 +761,12 @@ internal sealed class Manager : Form
         var selected = distros.SelectedItems.Count == 0 ? null : Current();
         var check = selected == null ? null : Verified(selected);
         var ready = CanAdapt();
-        if (!ready) stages.SelectedIndex = 0;
-        adaptButton.Enabled = !busy && ready;
+        if (!ready && stages.SelectedIndex == 1) stages.SelectedIndex = 0;
         probeButton.Enabled = buildButton.Enabled = testButton.Enabled = !busy && ready && profiles.SelectedItem != null;
         planButton.Enabled = probeButton.Enabled;
         applyButton.Enabled = planButton.Enabled && packagePlan?.Command != null;
         localAiButton.Enabled = !busy && ready;
         exportButton.Enabled = probeButton.Enabled;
-        editorButton.Enabled = !busy && ready;
-        ollamaButton.Enabled = !busy && ready && check.OllamaReady;
         toolsButton.Enabled = !busy && check != null && !check.BasicToolsReady && Workstation.ToolInstallCommand(check.DistroId) != null;
         if (selected == null) checkStatus.Text = "先检查 Windows 的 WSL 状态。需要新系统时，在左侧选择「安装发行版」。";
         else if (check == null) checkStatus.Text = "当前选中 " + selected.Name + "。先检查 WSL 版本及发行版内的工具。";
@@ -561,6 +775,7 @@ internal sealed class Manager : Form
         else if (!check.BasicToolsReady) checkStatus.Text = selected.Name + " 已检查。可补齐基础工具，或使用项目已有的工具链。";
         else checkStatus.Text = selected.Name + " 已完成初始检查。可前往「项目与 AI 适配」。";
         RenderReport();
+        UpdatePluginActions();
     }
 
     private async Task CheckEnvironment()
@@ -645,7 +860,7 @@ internal sealed class Manager : Form
         var arguments = new List<string> { "-d", name, "--cd", "~" };
         if (ollama)
         {
-            if (Verified(Current())?.OllamaReady != true)
+            if (!Plugin("ollama-wsl").Installed && Verified(Current())?.OllamaReady != true)
                 throw new InvalidOperationException("请先检查所选发行版，确认已安装 Ollama。");
             arguments.AddRange(new[] { "--exec", "env", "OLLAMA_HOST=127.0.0.1:11434", "OLLAMA_NO_CLOUD=1", "ollama", "serve" });
         }
@@ -753,6 +968,7 @@ internal sealed class Manager : Form
 
     private async Task<string> CheckCodex(string distro, string path, string linuxPath, bool register)
     {
+        if (!pluginPreferences.Enabled("codex")) return "disabled";
         var available = await Workstation.AvailableProfiles(distro, path, linuxPath, Log);
         if (available.Length == 0) return "no_profiles";
         var helper = await Wsl.LinuxPath(distro, Path.Combine(AppDirectory, "register_codex.py"));

@@ -21,7 +21,7 @@ cd WorkstationManager
 powershell -NoProfile -File .\windows\Build.ps1
 ```
 
-编译需要 MSBuild 与 .NET Framework 4.7 目标包。运行 `build/windows-manager/WorkstationManager.exe`，检查所选 WSL 发行版后进入项目和 AI 适配。参阅 [Windows 使用和构建说明](windows/README.md)。
+编译需要 MSBuild 与 .NET Framework 4.7 目标包。运行 `build/windows-manager/WorkstationManager.exe`，检查所选 WSL 发行版后进入项目和 AI 适配。「插件管理」提供 Windows Ollama、WSL Ollama、Codex MCP 和 VS Code 的检测、使用入口和启停偏好。参阅 [Windows 使用和构建说明](windows/README.md)。
 
 ## 命令行与 MCP
 

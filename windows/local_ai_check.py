@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -98,4 +99,14 @@ def check_model(send=request):
 
 
 if __name__ == "__main__":
-    print(json.dumps(dict(check_model(), cuda_devices=cuda_devices())))
+    if sys.argv[1:] == ["--version"]:
+        try:
+            with request("/api/version") as response:
+                version = json.load(response).get("version")
+        except (OSError, ValueError, AttributeError):
+            version = None
+        print(json.dumps({"version": version}))
+    elif sys.argv[1:] == ["--cuda-only"]:
+        print(json.dumps({"status": "disabled", "cuda_devices": cuda_devices()}))
+    else:
+        print(json.dumps(dict(check_model(), cuda_devices=cuda_devices())))

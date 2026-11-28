@@ -53,3 +53,36 @@ if ($runner.Calls.Count -ne 1 -or $results[0].status -ne 'command_failed' -or $r
     throw 'Plan failure did not stop subsequent steps.'
 }
 'Package plans and step failure receipts passed. No package commands were executed.'
+
+$pluginType = $assembly.GetType('PluginCatalog', $true)
+$catalog = $pluginType.GetMethod('Create', $static).Invoke($null, @())
+$ids = @($catalog | ForEach-Object { $_.GetType().GetProperty('Id', $instance).GetValue($_) })
+if (($ids -join ',') -ne 'ollama-windows,ollama-wsl,codex,vscode') { throw 'Plugin catalog is incomplete.' }
+$preferencesType = $assembly.GetType('PluginPreferences', $true)
+$tempDirectory = Join-Path $root ('build\plugin-test-' + [Guid]::NewGuid().ToString('N'))
+$settings = Join-Path $tempDirectory 'plugins-v1.json'
+$ctor = $preferencesType.GetConstructor($instance, $null, [type[]]@([string]), $null)
+$enabled = $preferencesType.GetMethod('Enabled', $instance)
+$setEnabled = $preferencesType.GetMethod('SetEnabled', $instance)
+$preferences = $ctor.Invoke([string[]]@($settings))
+if (-not $enabled.Invoke($preferences, [string[]]@('ollama-windows'))) { throw 'Plugin defaults should be enabled.' }
+$setEnabled.Invoke($preferences, [object[]]@('ollama-windows', $false))
+$reloaded = $ctor.Invoke([string[]]@($settings))
+if ($enabled.Invoke($reloaded, [string[]]@('ollama-windows')) -or -not $enabled.Invoke($reloaded, [string[]]@('ollama-wsl'))) {
+    throw 'Plugin preference was not persisted or affected the other Ollama backend.'
+}
+$modelNames = @('a:cloud','b-cloud','local')
+$models = [Array]::CreateInstance([Collections.Generic.Dictionary[string,object]], $modelNames.Length)
+$index = 0
+foreach ($name in $modelNames) {
+    $model = [Collections.Generic.Dictionary[string,object]]::new()
+    $model.Add('name', $name)
+    $model.Add('digest', 'fixture')
+    $model.Add('size', 50)
+    $models.SetValue($model.PSObject.BaseObject, $index)
+    $index++
+}
+if ($pluginType.GetMethod('LoadedLocalModel', $static).Invoke($null, [object[]]@(,($models.PSObject.BaseObject))) -ne 'local') {
+    throw 'Native Ollama selection must use a loaded local model.'
+}
+'Plugin catalog, persisted preferences, and loaded local model selection passed.'
