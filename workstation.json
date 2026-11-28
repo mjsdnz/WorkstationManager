@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "profiles": {
+    "make-gcc": {
+      "tools": ["make", "g++"],
+      "build": [["make", "all", "CXX=g++", "BUILD_DIR={build_dir}"]],
+      "test": [["make", "check", "BUILD_DIR={build_dir}"]]
+    },
+    "make-clang": {
+      "tools": ["make", "clang++"],
+      "build": [["make", "all", "CXX=clang++", "BUILD_DIR={build_dir}"]],
+      "test": [["make", "check", "BUILD_DIR={build_dir}"]]
+    },
+    "cmake": {
+      "tools": ["cmake", "ctest"],
+      "build": [
+        ["cmake", "-S", "external/ProjectFoundation", "-B", "{build_dir}", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
+        ["cmake", "--build", "{build_dir}", "--config", "Release"]
+      ],
+      "test": [["ctest", "--test-dir", "{build_dir}", "-C", "Release", "--output-on-failure", "--no-tests=error"]]
+    }
+  }
+}

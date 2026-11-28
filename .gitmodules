@@ -1,0 +1,3 @@
+[submodule "external/ProjectFoundation"]
+	path = external/ProjectFoundation
+	url = https://github.com/mjsdnz/ProjectFoundation.git

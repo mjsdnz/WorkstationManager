@@ -1,0 +1,551 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+internal static class Workstation
+{
+    internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    internal const string Inventory = "if test -r /etc/os-release; then . /etc/os-release; printf 'distro=%s\\n' \"$ID\"; fi; " +
+        "uname -r; for tool in python3 git make g++ clang++ cmake gdb vulkaninfo ollama; do " +
+        "if command -v \"$tool\" >/dev/null 2>&1; then printf '%s available\\n' \"$tool\"; " +
+        "else printf '%s missing\\n' \"$tool\"; fi; done; " +
+        "if test -e /dev/dxg; then echo 'GPU device: available'; else echo 'GPU device: absent'; fi; " +
+        "if test -d /mnt/wslg; then echo 'WSLg: available'; else echo 'WSLg: absent'; fi";
+
+    internal static string ToolInstallCommand(string id)
+    {
+        switch (id)
+        {
+            case "arch": return "sudo pacman -Syu --needed python git gcc make";
+            case "ubuntu":
+            case "debian": return "sudo apt-get update && sudo apt-get install python3 git g++ make";
+            case "fedora": return "sudo dnf install python3 git gcc-c++ make";
+            default: return null;
+        }
+    }
+
+    internal static bool IsProject(string path)
+    {
+        return File.Exists(Path.Combine(path, "workstation.json")) &&
+               File.Exists(Path.Combine(path, "tools", "workstation.py")) &&
+               File.Exists(Path.Combine(path, "tools", "workstation_mcp.py"));
+    }
+
+    internal static async Task<string[]> AvailableProfiles(string distro, string windowsPath, string linuxPath, Action<string> log)
+    {
+        var config = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(windowsPath, "workstation.json")));
+        var profiles = (Dictionary<string, object>)config["profiles"];
+        var names = profiles.Keys.OrderBy(p => p == "make-gcc" ? 0 : p == "make-clang" ? 1 : 2).ThenBy(p => p);
+        var available = new List<string>();
+        foreach (var profile in names)
+        {
+            if (!Regex.IsMatch(profile, @"^[a-z0-9][a-z0-9-]{0,47}$")) continue;
+            var outcome = await Wsl.InDistro(distro, "python3", "-B", linuxPath + "/tools/workstation.py",
+                "probe", "--workspace", linuxPath, "--profile", profile);
+            var result = Json.Deserialize<Dictionary<string, object>>(outcome.Output);
+            if (result == null || !result.ContainsKey("status"))
+                throw new InvalidOperationException("项目探测命令没有返回有效结果。\n" + outcome.Error);
+            var status = (string)result["status"];
+            log(profile + "  ·  " + status);
+            if (status == "ok") available.Add(profile);
+        }
+        var make = available.Where(p => p == "make-gcc" || p == "make-clang").ToArray();
+        return make.Length == 0 ? available.ToArray() : make;
+    }
+
+    internal static void Install(string source, string directory, string programs, string workspace)
+    {
+        var files = new[] { "WorkstationManager.exe", "WorkstationManager.exe.config", "register_codex.py" };
+        foreach (var file in files)
+            if (!File.Exists(Path.Combine(source, file))) throw new FileNotFoundException("安装包缺少 " + file);
+        Directory.CreateDirectory(directory);
+        foreach (var file in files)
+        {
+            var from = Path.Combine(source, file);
+            var to = Path.Combine(directory, file);
+            if (!from.Equals(to, StringComparison.OrdinalIgnoreCase)) File.Copy(from, to, true);
+        }
+        Directory.CreateDirectory(programs);
+        var shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+        var link = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell,
+            new object[] { Path.Combine(programs, "开发工作站管理器.lnk") });
+        var linkType = link.GetType();
+        linkType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { Path.Combine(directory, "WorkstationManager.exe") });
+        linkType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link,
+            new object[] { Directory.Exists(workspace) ? Path.GetFullPath(workspace) : directory });
+        linkType.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+    }
+}
+
+internal sealed class Manager : Form
+{
+    private sealed class EnvironmentCheck
+    {
+        public int Version;
+        public string DistroId;
+        public bool PythonReady;
+        public bool OllamaReady;
+        public bool BasicToolsReady;
+    }
+
+    private static readonly string AppDirectory = Path.GetDirectoryName(typeof(Manager).Assembly.Location);
+    private readonly ListView distros = new ListView();
+    private readonly TextBox workspace = new TextBox();
+    private readonly TextBox output = new TextBox();
+    private readonly Label status = new Label();
+    private readonly Label checkStatus = new Label();
+    private readonly TabControl stages = new TabControl();
+    private readonly Dictionary<string, EnvironmentCheck> checks = new Dictionary<string, EnvironmentCheck>(StringComparer.OrdinalIgnoreCase);
+    private Button adaptButton;
+    private Button editorButton;
+    private Button ollamaButton;
+    private Button toolsButton;
+    private bool busy;
+    private readonly List<Button> actions = new List<Button>();
+
+    internal Manager()
+    {
+        Text = "开发工作站管理器";
+        Font = new Font("Microsoft YaHei UI", 10);
+        StartPosition = FormStartPosition.CenterScreen;
+        MinimumSize = new Size(940, 580);
+        ClientSize = new Size(1080, 650);
+        BackColor = Color.FromArgb(241, 245, 249);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, Padding = new Padding(18) };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+        var header = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(17, 29, 49), Padding = new Padding(18, 10, 12, 6) };
+        var subtitle = new Label { Text = "WSL 环境管理  ·  项目工具链  ·  本地 AI 接入", Dock = DockStyle.Fill,
+            ForeColor = Color.FromArgb(191, 209, 235), TextAlign = ContentAlignment.TopLeft };
+        var title = new Label { Text = "开发工作站", Dock = DockStyle.Top, Height = 42,
+            Font = new Font(Font.FontFamily, 20, FontStyle.Bold), ForeColor = Color.White };
+        header.Controls.Add(subtitle);
+        header.Controls.Add(title);
+        layout.Controls.Add(header, 0, 0);
+
+        var body = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, Padding = new Padding(0, 10, 0, 0) };
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 365));
+        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.Controls.Add(body, 0, 1);
+        body.Controls.Add(DistroPanel(), 0, 0);
+        body.Controls.Add(WorkspacePanel(), 1, 0);
+        status.Text = "就绪";
+        status.Dock = DockStyle.Fill;
+        status.TextAlign = ContentAlignment.MiddleLeft;
+        status.ForeColor = Color.FromArgb(51, 65, 85);
+        layout.Controls.Add(status, 0, 2);
+        Controls.Add(layout);
+        workspace.Text = FindProject();
+        distros.SelectedIndexChanged += (_, __) => UpdateStage();
+        UpdateStage();
+        Shown += async (_, __) => await Run("读取发行版", RefreshList);
+    }
+
+    private Control DistroPanel()
+    {
+        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, BackColor = Color.White, Padding = new Padding(12) };
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 105));
+        panel.Controls.Add(Heading("WSL 发行版"), 0, 0);
+        distros.Dock = DockStyle.Fill;
+        distros.View = View.Details;
+        distros.MultiSelect = false;
+        distros.HideSelection = false;
+        distros.FullRowSelect = true;
+        distros.Columns.Add("名称", 149);
+        distros.Columns.Add("状态", 82);
+        distros.Columns.Add("版本", 55);
+        panel.Controls.Add(distros, 0, 1);
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 0) };
+        Add(bar, "刷新", "读取发行版", RefreshList);
+        Add(bar, "打开终端", "打开终端", () => OpenTerminal(false));
+        Add(bar, "停止", "停止发行版", StopDistro);
+        Add(bar, "设为默认", "更新默认发行版", SetDefault);
+        Add(bar, "安装发行版", "安装 WSL", Install);
+        Add(bar, "更新 WSL", "更新 WSL", UpdateWsl);
+        panel.Controls.Add(bar, 0, 2);
+        return panel;
+    }
+
+    private Control WorkspacePanel()
+    {
+        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, BackColor = Color.White, Padding = new Padding(12) };
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 175));
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        stages.Dock = DockStyle.Fill;
+        var initial = new TabPage("初始环境检查") { BackColor = Color.White };
+        var adaptPage = new TabPage("项目与 AI 适配") { BackColor = Color.White };
+        stages.TabPages.Add(initial);
+        stages.TabPages.Add(adaptPage);
+        stages.Selecting += (_, e) =>
+        {
+            if (e.TabPage == adaptPage && !CanAdapt()) e.Cancel = true;
+        };
+        var setup = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Padding = new Padding(10) };
+        setup.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        setup.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        checkStatus.Dock = DockStyle.Fill;
+        checkStatus.ForeColor = Color.FromArgb(24, 41, 66);
+        checkStatus.TextAlign = ContentAlignment.MiddleLeft;
+        setup.Controls.Add(checkStatus, 0, 0);
+        var setupActions = new FlowLayoutPanel { Dock = DockStyle.Fill };
+        Add(setupActions, "检查 WSL 环境", "检查初始环境", CheckEnvironment);
+        toolsButton = Add(setupActions, "补齐基础工具", "安装基础工具", InstallTools);
+        Add(setupActions, "安装到本机", "安装管理器", InstallManager);
+        setup.Controls.Add(setupActions, 0, 1);
+        initial.Controls.Add(setup);
+
+        var projectPanel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, Padding = new Padding(10) };
+        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+        projectPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        projectPanel.Controls.Add(Heading("在已检查的发行版中适配项目"), 0, 0);
+        var picker = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
+        picker.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        picker.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 105));
+        workspace.Dock = DockStyle.Fill;
+        workspace.AccessibleName = "项目工作区路径";
+        picker.Controls.Add(workspace, 0, 0);
+        Add(picker, "选择项目…", "选择项目", PickProject);
+        projectPanel.Controls.Add(picker, 0, 1);
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 3, 0, 0) };
+        adaptButton = Add(bar, "一键适配", "适配项目和 AI 环境", Adapt);
+        adaptButton.FlatStyle = FlatStyle.Flat;
+        adaptButton.FlatAppearance.BorderSize = 0;
+        adaptButton.BackColor = Color.FromArgb(35, 85, 190);
+        adaptButton.ForeColor = Color.White;
+        ollamaButton = Add(bar, "启动 Ollama", "启动 Ollama", () => OpenTerminal(true));
+        editorButton = Add(bar, "打开 VS Code", "打开 VS Code", OpenEditor);
+        projectPanel.Controls.Add(bar, 0, 2);
+        adaptPage.Controls.Add(projectPanel);
+        panel.Controls.Add(stages, 0, 0);
+        panel.Controls.Add(Heading("操作结果"), 0, 1);
+        output.Dock = DockStyle.Fill;
+        output.Multiline = true;
+        output.ReadOnly = true;
+        output.ScrollBars = ScrollBars.Vertical;
+        output.Font = new Font("Consolas", 10);
+        output.BackColor = Color.FromArgb(248, 250, 252);
+        output.AccessibleName = "操作结果";
+        panel.Controls.Add(output, 0, 2);
+        return panel;
+    }
+
+    private Label Heading(string text)
+    {
+        return new Label { Text = text, Dock = DockStyle.Fill, Font = new Font(Font, FontStyle.Bold),
+            ForeColor = Color.FromArgb(24, 41, 66), TextAlign = ContentAlignment.MiddleLeft };
+    }
+
+    private Button Add(Control parent, string text, string description, Func<Task> action)
+    {
+        var button = new Button { Text = text, AutoSize = true, MinimumSize = new Size(76, 34), Margin = new Padding(3) };
+        button.Click += async (_, __) => await Run(description, action);
+        actions.Add(button);
+        parent.Controls.Add(button);
+        return button;
+    }
+
+    private async Task Run(string description, Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        foreach (var button in actions) button.Enabled = false;
+        status.Text = description + "…";
+        try { await action(); status.Text = "就绪"; }
+        catch (Exception error) { Log(error.Message); status.Text = description + "未完成"; }
+        finally
+        {
+            busy = false;
+            foreach (var button in actions) button.Enabled = true;
+            UpdateStage();
+        }
+    }
+
+    private void Log(string line)
+    {
+        var normalized = line.TrimEnd().Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
+        output.AppendText(normalized + Environment.NewLine);
+    }
+
+    private Distro Current()
+    {
+        if (distros.SelectedItems.Count == 0) throw new InvalidOperationException("请先选择一个已安装的发行版。");
+        return (Distro)distros.SelectedItems[0].Tag;
+    }
+
+    private EnvironmentCheck Verified(Distro distro)
+    {
+        return checks.TryGetValue(distro.Name, out var check) && check.Version == distro.Version ? check : null;
+    }
+
+    private bool CanAdapt()
+    {
+        if (distros.SelectedItems.Count == 0) return false;
+        var check = Verified(Current());
+        return check != null && check.Version == 2 && check.PythonReady;
+    }
+
+    private void UpdateStage()
+    {
+        var selected = distros.SelectedItems.Count == 0 ? null : Current();
+        var check = selected == null ? null : Verified(selected);
+        var ready = CanAdapt();
+        if (!ready) stages.SelectedIndex = 0;
+        adaptButton.Enabled = !busy && ready;
+        editorButton.Enabled = !busy && ready;
+        ollamaButton.Enabled = !busy && ready && check.OllamaReady;
+        toolsButton.Enabled = !busy && check != null && !check.BasicToolsReady && Workstation.ToolInstallCommand(check.DistroId) != null;
+        if (selected == null) checkStatus.Text = "先检查 Windows 的 WSL 状态。需要新系统时，在左侧选择「安装发行版」。";
+        else if (check == null) checkStatus.Text = "当前选中 " + selected.Name + "。先检查 WSL 版本及发行版内的工具。";
+        else if (check.Version != 2) checkStatus.Text = selected.Name + " 使用 WSL 1。项目适配需要 WSL 2。";
+        else if (!check.PythonReady) checkStatus.Text = selected.Name + " 的 Codex 适配需要 Python 3.11 或更新版本。";
+        else if (!check.BasicToolsReady) checkStatus.Text = selected.Name + " 已检查。可补齐基础工具，或使用项目已有的工具链。";
+        else checkStatus.Text = selected.Name + " 已完成初始检查。可前往「项目与 AI 适配」。";
+    }
+
+    private async Task CheckEnvironment()
+    {
+        output.Clear();
+        var distro = distros.SelectedItems.Count == 0 ? null : Current();
+        if (distro != null) checks.Remove(distro.Name);
+        var version = await Wsl.Run("--version");
+        if (version.ExitCode == 0) Log(version.Output);
+        var host = await Wsl.Run("--status");
+        var statusText = (host.Output + host.Error).Trim();
+        if (statusText.Length > 0) Log(statusText);
+        if (distro == null)
+        {
+            Log("选择一个已安装的发行版继续。也可以从左侧安装新发行版。");
+            return;
+        }
+        Log(distro.Name + "  ·  WSL " + distro.Version);
+        var inventory = (await Wsl.InDistro(distro.Name, "sh", "-c", Workstation.Inventory)).RequireSuccess();
+        Log(inventory);
+        var lines = inventory.Split('\n').Select(line => line.Trim()).ToArray();
+        var python = await Wsl.InDistro(distro.Name, "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 11))");
+        checks[distro.Name] = new EnvironmentCheck { Version = distro.Version,
+            DistroId = lines.FirstOrDefault(line => line.StartsWith("distro=", StringComparison.Ordinal))?.Substring(7),
+            PythonReady = python.ExitCode == 0, OllamaReady = lines.Contains("ollama available"),
+            BasicToolsReady = new[] { "python3", "git", "make", "g++" }.All(tool => lines.Contains(tool + " available")) };
+    }
+
+    private async Task InstallTools()
+    {
+        var distro = Current();
+        var check = Verified(distro);
+        var command = Workstation.ToolInstallCommand(check?.DistroId);
+        if (command == null) throw new InvalidOperationException("请先检查该发行版。此发行版可使用其原有的包管理工具。");
+        if (!Confirm("在 " + distro.Name + " 中运行以下包管理命令？\n\n" + command + "\n\n命令在终端中运行，可在那里输入 sudo 密码。")) return;
+        checks.Remove(distro.Name);
+        var start = Wsl.StartInfo(Wsl.Exe, new[] { "-d", distro.Name, "--cd", "~", "--exec", "sh", "-c", command });
+        start.UseShellExecute = true;
+        using (var process = Process.Start(start))
+        {
+            await Task.Run(() => process.WaitForExit());
+            if (process.ExitCode != 0) throw new InvalidOperationException("包管理命令退出码 " + process.ExitCode + "。请查看终端或重新检查环境。");
+        }
+        if (distros.SelectedItems.Count > 0 && Current().Name == distro.Name) await CheckEnvironment();
+        else Log("基础工具安装完成。请重新选择并检查 " + distro.Name + "。");
+    }
+
+    private async Task RefreshList()
+    {
+        var selected = distros.SelectedItems.Count == 0 ? null : Current().Name;
+        var listing = await Wsl.Run("--list", "--verbose");
+        if (listing.ExitCode != 0)
+        {
+            distros.Items.Clear();
+            Log("无法列出发行版。如尚未安装，可使用「安装发行版」。");
+            listing.RequireSuccess();
+        }
+        var entries = Wsl.ParseList(listing.Output);
+        var installed = new HashSet<string>(entries.Select(distro => distro.Name), StringComparer.OrdinalIgnoreCase);
+        foreach (var name in checks.Keys.Where(name => !installed.Contains(name)).ToArray()) checks.Remove(name);
+        distros.Items.Clear();
+        foreach (var distro in entries)
+        {
+            var row = new ListViewItem(new[] { distro.Name + (distro.Default ? "  ★" : ""), distro.State, "WSL " + distro.Version }) { Tag = distro };
+            distros.Items.Add(row);
+            if (selected == null ? distro.Default : selected == distro.Name) row.Selected = true;
+        }
+        if (distros.SelectedItems.Count == 0 && distros.Items.Count > 0) distros.Items[0].Selected = true;
+        Log("已发现 " + entries.Length + " 个发行版。\n");
+    }
+
+    private Task OpenTerminal(bool ollama)
+    {
+        var name = Current().Name;
+        var arguments = new List<string> { "-d", name, "--cd", "~" };
+        if (ollama)
+        {
+            if (Verified(Current())?.OllamaReady != true)
+                throw new InvalidOperationException("请先检查所选发行版，确认已安装 Ollama。");
+            arguments.AddRange(new[] { "--exec", "env", "OLLAMA_HOST=127.0.0.1:11434", "OLLAMA_NO_CLOUD=1", "ollama", "serve" });
+        }
+        var start = Wsl.StartInfo(Wsl.Exe, arguments);
+        start.UseShellExecute = true;
+        Process.Start(start)?.Dispose();
+        return Task.CompletedTask;
+    }
+
+    private bool Confirm(string text)
+    {
+        return MessageBox.Show(this, text, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2) == DialogResult.OK;
+    }
+
+    private async Task StopDistro()
+    {
+        var distro = Current();
+        if (!Confirm("停止 " + distro.Name + " 会中断其中的进程。确认停止？")) return;
+        (await Wsl.Run("--terminate", distro.Name)).RequireSuccess();
+        await RefreshList();
+    }
+
+    private async Task SetDefault()
+    {
+        var distro = Current();
+        if (distro.Default || !Confirm("将 " + distro.Name + " 设为 WSL 默认发行版？")) return;
+        (await Wsl.Run("--set-default", distro.Name)).RequireSuccess();
+        await RefreshList();
+    }
+
+    private async Task Install()
+    {
+        var listing = await Wsl.Run("--list", "--online");
+        var names = Regex.Matches(listing.Output, @"(?m)^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)[ \t]{2,}\S")
+            .Cast<Match>().Select(m => m.Groups[1].Value).Where(n => n != "NAME").Distinct().ToArray();
+        using (var dialog = new Form { Text = "安装 WSL 发行版", ClientSize = new Size(410, 135), StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false, Font = Font })
+        {
+            var select = new ComboBox { Left = 16, Top = 43, Width = 376 };
+            select.Items.AddRange(names);
+            if (names.Length > 0) select.SelectedIndex = 0;
+            var label = new Label { Left = 16, Top = 14, AutoSize = true, Text = "选择或输入发行版 ID（例如 Ubuntu 或 Debian）" };
+            var ok = new Button { Left = 215, Top = 92, Width = 85, Text = "继续", DialogResult = DialogResult.OK };
+            var cancel = new Button { Left = 307, Top = 92, Width = 85, Text = "取消", DialogResult = DialogResult.Cancel };
+            dialog.Controls.AddRange(new Control[] { label, select, ok, cancel });
+            dialog.AcceptButton = ok;
+            dialog.CancelButton = cancel;
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            var distro = select.Text.Trim();
+            if (!Regex.IsMatch(distro, @"^[A-Za-z0-9][A-Za-z0-9_.-]*$")) throw new InvalidOperationException("发行版 ID 无效。");
+            if (distros.Items.Cast<ListViewItem>().Any(row => ((Distro)row.Tag).Name.Equals(distro, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("该发行版已经安装。");
+            if (!Confirm("安装 " + distro + " 会下载发行版并可能启用 Windows 功能。确认继续？")) return;
+            checks.Remove(distro);
+            await CompleteSetup(await Wsl.Elevated("--install", "--distribution", distro, "--no-launch"), distro);
+        }
+    }
+
+    private async Task UpdateWsl()
+    {
+        if (Confirm("通过 Windows 更新渠道安装 WSL 更新？"))
+            await CompleteSetup(await Wsl.Elevated("--update"), null);
+    }
+
+    private async Task CompleteSetup(int code, string installed)
+    {
+        if (installed == null && (code == 0 || code == 3010)) checks.Clear();
+        if (code == 3010) { Log("操作已完成。Windows 要求重新启动。"); return; }
+        if (code != 0) throw new InvalidOperationException("安装命令退出码 " + code + "，请查看打开的 WSL 窗口。");
+        Log(installed != null ? "安装命令已完成。若刚启用 WSL，请先重启 Windows；随后打开新发行版的终端完成初始化，再检查环境。" : "更新完成，请重新检查发行版环境。");
+        await RefreshList();
+        if (installed != null)
+        {
+            var row = distros.Items.Cast<ListViewItem>().FirstOrDefault(item => ((Distro)item.Tag).Name.Equals(installed, StringComparison.OrdinalIgnoreCase));
+            if (row != null) { row.Selected = true; row.EnsureVisible(); }
+            stages.SelectedIndex = 0;
+        }
+    }
+
+    private async Task Adapt()
+    {
+        var distro = Current();
+        if (!CanAdapt()) throw new InvalidOperationException("请先完成所选发行版的初始检查。项目适配需要 WSL 2 和 Python 3.11。");
+        var path = Path.GetFullPath(workspace.Text.Trim());
+        if (!Workstation.IsProject(path)) throw new InvalidOperationException("请选择包含 workstation.json 和工具脚本的项目根目录。");
+        output.Clear();
+        var linuxPath = await Wsl.LinuxPath(distro.Name, path);
+        Log("项目路径  ·  " + linuxPath);
+        var profiles = await Workstation.AvailableProfiles(distro.Name, path, linuxPath, Log);
+        if (profiles.Length == 0) { Log("没有可用的项目构建预设。"); return; }
+        var helper = await Wsl.LinuxPath(distro.Name, Path.Combine(AppDirectory, "register_codex.py"));
+        var home = Environment.GetEnvironmentVariable("CODEX_HOME");
+        if (string.IsNullOrWhiteSpace(home)) home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+        var config = await Wsl.LinuxPath(distro.Name, Path.GetFullPath(Path.Combine(home, "config.toml")));
+        var prefix = new[] { "python3", "-B", helper };
+        var args = new[] { config, distro.Name, linuxPath }.Concat(profiles);
+        var result = (await Wsl.InDistro(distro.Name, prefix.Concat(new[] { "--check" }).Concat(args).ToArray())).RequireSuccess().Trim();
+        if (result == "needs_registration")
+        {
+            if (!Confirm("将可用预设 " + string.Join("、", profiles) + " 注册到当前 Windows 用户的 Codex？已有配置会保留。")) return;
+            result = (await Wsl.InDistro(distro.Name, prefix.Concat(args).ToArray())).RequireSuccess().Trim();
+        }
+        if (result == "already_registered") Log("Codex 已适配当前工作区和预设。");
+        else if (result == "registered") Log("Codex 接入已保存。重启 Codex 后在项目会话中使用。");
+        else if (result == "registration_conflict") Log("Codex 中已有不同的工作站注册，已保留该配置。请检查现有注册。");
+        else throw new InvalidOperationException("Codex 适配返回未知结果。");
+    }
+
+    private Task PickProject()
+    {
+        using (var picker = new FolderBrowserDialog { Description = "选择可信项目的根目录", ShowNewFolderButton = false })
+        {
+            if (Directory.Exists(workspace.Text)) picker.SelectedPath = workspace.Text;
+            if (picker.ShowDialog(this) == DialogResult.OK) workspace.Text = picker.SelectedPath;
+        }
+        return Task.CompletedTask;
+    }
+
+    private async Task OpenEditor()
+    {
+        if (!CanAdapt()) throw new InvalidOperationException("请先完成初始环境检查。");
+        var distro = Current();
+        var path = Path.GetFullPath(workspace.Text.Trim());
+        if (!Workstation.IsProject(path)) throw new InvalidOperationException("请先选择项目根目录。");
+        if (!Confirm("用 VS Code 的 WSL 窗口打开项目？首次连接可能会安装 VS Code Server。")) return;
+        var linux = await Wsl.LinuxPath(distro.Name, path);
+        (await Wsl.Run("-d", distro.Name, "--cd", linux, "--exec", "code", ".")).RequireSuccess();
+        Log("已请求 VS Code 打开 WSL 项目。");
+    }
+
+    private Task InstallManager()
+    {
+        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ProjectFoundation", "WorkstationManager");
+        if (!Confirm("将管理器安装到当前用户，并创建开始菜单快捷方式？\n" + directory)) return Task.CompletedTask;
+        var programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+        Workstation.Install(AppDirectory, directory, programs, workspace.Text);
+        Log("已安装，可以从开始菜单打开「开发工作站管理器」。");
+        return Task.CompletedTask;
+    }
+
+    private static string FindProject()
+    {
+        foreach (var start in new[] { Environment.CurrentDirectory, AppDirectory })
+            for (var folder = new DirectoryInfo(start); folder != null; folder = folder.Parent)
+                if (Workstation.IsProject(folder.FullName)) return folder.FullName;
+        return "";
+    }
+
+    [STAThread]
+    private static void Main()
+    {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new Manager());
+    }
+}

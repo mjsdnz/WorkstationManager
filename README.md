@@ -1,0 +1,49 @@
+# WorkstationManager
+
+适用于 Windows 和 WSL2 的项目环境管理器。Windows 界面负责发行版管理、环境检查与适配，CLI 和本地 MCP 共用项目的 `probe`、`build`、`test` 操作。开发期从便携构建运行桌面应用。
+
+## 底层项目
+
+`external/ProjectFoundation` 是固定版本的 Git 子模块。默认 Make 和 CMake 预设使用它的 C++17 契约测试，验证当前工作区的工具链。查看 [ProjectFoundation](https://github.com/mjsdnz/ProjectFoundation)。
+
+克隆时初始化子模块。访问权限需要同时覆盖管理器和底层仓库。
+
+```sh
+git clone --recurse-submodules https://github.com/mjsdnz/WorkstationManager.git
+cd WorkstationManager
+```
+
+已克隆的工作区可运行 `git submodule update --init --recursive` 初始化依赖。GUI 与 Python 接口的独立测试可在未拉取子模块时运行。
+
+## Windows 界面
+
+```powershell
+powershell -NoProfile -File .\windows\Build.ps1
+```
+
+编译需要 MSBuild 与 .NET Framework 4.7 目标包。运行 `build/windows-manager/WorkstationManager.exe`，检查所选 WSL 发行版后进入项目和 AI 适配。参阅 [Windows 使用和构建说明](windows/README.md)。
+
+## 命令行与 MCP
+
+`tools/workstation.py` 需要 Python 3.9 或更新版本，使用项目根目录 `workstation.json` 声明的预设。构建和测试使用同一个预设。WSL 可使用 `make-gcc`、`make-clang` 或 `cmake`，Windows 可在初始化工具链后使用 `cmake`。
+
+```sh
+python3 tools/workstation.py probe --profile make-gcc
+python3 tools/workstation.py build --profile make-gcc
+python3 tools/workstation.py test --profile make-gcc
+python3 -B -m unittest discover -s tools
+```
+
+命令以 JSON 返回状态、退出码和本地诊断。MCP 基于同一套操作，启用时固定可信项目路径及可用预设，返回结构化摘要。以下是同一执行环境内的 Codex 配置示例，将占位路径替换为实际绝对路径。
+
+```toml
+[mcp_servers.workstation_manager]
+command = "python3"
+args = ["-B", "<项目目录>/tools/workstation_mcp.py", "--workspace", "<项目目录>", "--profile", "make-gcc"]
+tool_timeout_sec = 330
+default_tools_approval_mode = "writes"
+```
+
+## 开发方向
+
+优先实现项目就绪报告、可预览的适配计划与实际构建和测试验收。具体目标见 [路线图](ROADMAP.md)。公开发布和商业分发的许可证待权利人确定。
