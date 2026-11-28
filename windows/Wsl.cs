@@ -57,7 +57,12 @@ internal static class Wsl
         return Encoding.UTF8.GetString(bytes).Trim('\uFEFF', '\0');
     }
 
-    internal static async Task<RunResult> Run(params string[] args)
+    internal static Task<RunResult> Run(params string[] args)
+    {
+        return RunWithTimeout(45, args);
+    }
+
+    private static async Task<RunResult> RunWithTimeout(int seconds, string[] args)
     {
         var start = StartInfo(Exe, args);
         start.CreateNoWindow = true;
@@ -69,10 +74,10 @@ internal static class Wsl
         {
             var readOutput = process.StandardOutput.BaseStream.CopyToAsync(output);
             var readError = process.StandardError.BaseStream.CopyToAsync(error);
-            if (!await Task.Run(() => process.WaitForExit(45000)))
+            if (!await Task.Run(() => process.WaitForExit(seconds * 1000)))
             {
                 try { process.Kill(); } catch (InvalidOperationException) { }
-                throw new TimeoutException("WSL 在 45 秒内没有完成。请检查发行版的初次启动状态。");
+                throw new TimeoutException("WSL 在 " + seconds + " 秒内没有完成。");
             }
             await Task.WhenAll(readOutput, readError);
             return new RunResult { ExitCode = process.ExitCode, Output = Decode(output.ToArray()), Error = Decode(error.ToArray()) };
@@ -81,7 +86,12 @@ internal static class Wsl
 
     internal static Task<RunResult> InDistro(string distro, params string[] args)
     {
-        return Run(new[] { "-d", distro, "--cd", "/", "--exec" }.Concat(args).ToArray());
+        return InDistroWithTimeout(distro, 45, args);
+    }
+
+    internal static Task<RunResult> InDistroWithTimeout(string distro, int seconds, params string[] args)
+    {
+        return RunWithTimeout(seconds, new[] { "-d", distro, "--cd", "/", "--exec" }.Concat(args).ToArray());
     }
 
     internal static Distro[] ParseList(string listing)

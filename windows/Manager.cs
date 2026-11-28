@@ -41,21 +41,12 @@ internal static class Workstation
 
     internal static async Task<string[]> AvailableProfiles(string distro, string windowsPath, string linuxPath, Action<string> log)
     {
-        var config = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(windowsPath, "workstation.json")));
-        var profiles = (Dictionary<string, object>)config["profiles"];
-        var names = profiles.Keys.OrderBy(p => p == "make-gcc" ? 0 : p == "make-clang" ? 1 : 2).ThenBy(p => p);
         var available = new List<string>();
-        foreach (var profile in names)
+        foreach (var profile in ProjectWorkflow.Profiles(windowsPath))
         {
-            if (!Regex.IsMatch(profile, @"^[a-z0-9][a-z0-9-]{0,47}$")) continue;
-            var outcome = await Wsl.InDistro(distro, "python3", "-B", linuxPath + "/tools/workstation.py",
-                "probe", "--workspace", linuxPath, "--profile", profile);
-            var result = Json.Deserialize<Dictionary<string, object>>(outcome.Output);
-            if (result == null || !result.ContainsKey("status"))
-                throw new InvalidOperationException("项目探测命令没有返回有效结果。\n" + outcome.Error);
-            var status = (string)result["status"];
-            log(profile + "  ·  " + status);
-            if (status == "ok") available.Add(profile);
+            var result = await ProjectWorkflow.Execute(distro, linuxPath, profile, "probe");
+            log(profile + "  ·  " + result.status);
+            if (result.Passed) available.Add(profile);
         }
         var make = available.Where(p => p == "make-gcc" || p == "make-clang").ToArray();
         return make.Length == 0 ? available.ToArray() : make;
@@ -103,11 +94,23 @@ internal sealed class Manager : Form
     private readonly Label status = new Label();
     private readonly Label checkStatus = new Label();
     private readonly TabControl stages = new TabControl();
+    private readonly ComboBox profiles = new ComboBox();
+    private readonly ListView readiness = new ListView();
+    private readonly Label projectState = new Label();
+    private ProjectReport report = new ProjectReport();
+    private PackagePlan packagePlan;
     private readonly Dictionary<string, EnvironmentCheck> checks = new Dictionary<string, EnvironmentCheck>(StringComparer.OrdinalIgnoreCase);
     private Button adaptButton;
     private Button editorButton;
     private Button ollamaButton;
     private Button toolsButton;
+    private Button probeButton;
+    private Button buildButton;
+    private Button testButton;
+    private Button planButton;
+    private Button applyButton;
+    private Button localAiButton;
+    private Button exportButton;
     private bool busy;
     private readonly List<Button> actions = new List<Button>();
 
@@ -116,8 +119,8 @@ internal sealed class Manager : Form
         Text = "开发工作站管理器";
         Font = new Font("Microsoft YaHei UI", 10);
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(940, 580);
-        ClientSize = new Size(1080, 650);
+        MinimumSize = new Size(960, 690);
+        ClientSize = new Size(1080, 720);
         BackColor = Color.FromArgb(241, 245, 249);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, Padding = new Padding(18) };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
@@ -145,7 +148,10 @@ internal sealed class Manager : Form
         layout.Controls.Add(status, 0, 2);
         Controls.Add(layout);
         workspace.Text = FindProject();
-        distros.SelectedIndexChanged += (_, __) => UpdateStage();
+        LoadProfiles();
+        workspace.TextChanged += (_, __) => { LoadProfiles(); ResetReport(); };
+        profiles.SelectedIndexChanged += (_, __) => ResetReport();
+        distros.SelectedIndexChanged += (_, __) => ResetReport();
         UpdateStage();
         Shown += async (_, __) => await Run("读取发行版", RefreshList);
     }
@@ -192,6 +198,8 @@ internal sealed class Manager : Form
         {
             if (e.TabPage == adaptPage && !CanAdapt()) e.Cancel = true;
         };
+        stages.SelectedIndexChanged += (_, __) =>
+            panel.RowStyles[0].Height = stages.SelectedTab == adaptPage ? 405 : 175;
         var setup = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Padding = new Padding(10) };
         setup.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         setup.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -206,11 +214,15 @@ internal sealed class Manager : Form
         setup.Controls.Add(setupActions, 0, 1);
         initial.Controls.Add(setup);
 
-        var projectPanel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, Padding = new Padding(10) };
+        var projectPanel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 5, Padding = new Padding(10) };
         projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
         projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
         projectPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        projectPanel.Controls.Add(Heading("在已检查的发行版中适配项目"), 0, 0);
+        projectState.Dock = DockStyle.Fill;
+        projectState.TextAlign = ContentAlignment.MiddleLeft;
+        projectPanel.Controls.Add(projectState, 0, 0);
         var picker = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
         picker.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         picker.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 105));
@@ -219,15 +231,37 @@ internal sealed class Manager : Form
         picker.Controls.Add(workspace, 0, 0);
         Add(picker, "选择项目…", "选择项目", PickProject);
         projectPanel.Controls.Add(picker, 0, 1);
+        var profileBar = new FlowLayoutPanel { Dock = DockStyle.Fill };
+        profileBar.Controls.Add(new Label { Text = "构建预设", AutoSize = true, Margin = new Padding(3, 7, 3, 0) });
+        profiles.DropDownStyle = ComboBoxStyle.DropDownList;
+        profiles.Width = 210;
+        profiles.AccessibleName = "构建预设";
+        profileBar.Controls.Add(profiles);
+        projectPanel.Controls.Add(profileBar, 0, 2);
         var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 3, 0, 0) };
-        adaptButton = Add(bar, "一键适配", "适配项目和 AI 环境", Adapt);
+        probeButton = Add(bar, "检查项目", "检查项目环境", () => RunProject("probe"));
+        buildButton = Add(bar, "构建", "构建项目", () => RunProject("build"));
+        testButton = Add(bar, "测试", "测试项目", () => RunProject("test"));
+        planButton = Add(bar, "适配计划", "生成适配计划", PreviewPlan);
+        applyButton = Add(bar, "应用工具计划", "应用工具适配", ApplyPlan);
+        adaptButton = Add(bar, "接入 Codex", "接入 Codex", Adapt);
         adaptButton.FlatStyle = FlatStyle.Flat;
         adaptButton.FlatAppearance.BorderSize = 0;
         adaptButton.BackColor = Color.FromArgb(35, 85, 190);
         adaptButton.ForeColor = Color.White;
         ollamaButton = Add(bar, "启动 Ollama", "启动 Ollama", () => OpenTerminal(true));
+        localAiButton = Add(bar, "检查本地 AI", "验证本地 AI", CheckLocalAi);
         editorButton = Add(bar, "打开 VS Code", "打开 VS Code", OpenEditor);
-        projectPanel.Controls.Add(bar, 0, 2);
+        exportButton = Add(bar, "导出报告", "导出项目就绪报告", ExportReport);
+        projectPanel.Controls.Add(bar, 0, 3);
+        readiness.Dock = DockStyle.Fill;
+        readiness.View = View.Details;
+        readiness.FullRowSelect = true;
+        readiness.AccessibleName = "项目就绪报告";
+        readiness.Columns.Add("检查项", 105);
+        readiness.Columns.Add("状态", 100);
+        readiness.Columns.Add("证据", 400);
+        projectPanel.Controls.Add(readiness, 0, 4);
         adaptPage.Controls.Add(projectPanel);
         panel.Controls.Add(stages, 0, 0);
         panel.Controls.Add(Heading("操作结果"), 0, 1);
@@ -261,6 +295,7 @@ internal sealed class Manager : Form
     {
         if (busy) return;
         busy = true;
+        distros.Enabled = workspace.Enabled = profiles.Enabled = false;
         foreach (var button in actions) button.Enabled = false;
         status.Text = description + "…";
         try { await action(); status.Text = "就绪"; }
@@ -268,6 +303,7 @@ internal sealed class Manager : Form
         finally
         {
             busy = false;
+            distros.Enabled = workspace.Enabled = profiles.Enabled = true;
             foreach (var button in actions) button.Enabled = true;
             UpdateStage();
         }
@@ -277,6 +313,212 @@ internal sealed class Manager : Form
     {
         var normalized = line.TrimEnd().Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
         output.AppendText(normalized + Environment.NewLine);
+    }
+
+    private void LoadProfiles()
+    {
+        profiles.Items.Clear();
+        try
+        {
+            var path = workspace.Text.Trim();
+            if (path.Length == 0 || !Workstation.IsProject(path)) return;
+            profiles.Items.AddRange(ProjectWorkflow.Profiles(path));
+            if (profiles.Items.Count > 0) profiles.SelectedIndex = 0;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (ArgumentException) { }
+        catch (InvalidOperationException) { }
+    }
+
+    private void ResetReport()
+    {
+        report = new ProjectReport();
+        packagePlan = null;
+        UpdateStage();
+    }
+
+    private void RenderReport()
+    {
+        var distro = distros.SelectedItems.Count == 0 ? "未选择发行版" : Current().Name;
+        projectState.Text = distro + "  ·  " + (profiles.SelectedItem ?? "未选择预设") + "  ·  " + (report.Ready ? "项目已就绪" : "项目待验收");
+        readiness.BeginUpdate();
+        try
+        {
+            readiness.Items.Clear();
+            AddResultRow("工具链", report.Probe);
+            AddResultRow("构建", report.Build);
+            AddResultRow("测试", report.Test);
+            var codex = report.Codex;
+            var state = codex == null ? "未验证" : codex == "already_registered" || codex == "registered" ? "已满足" :
+                codex == "needs_registration" || codex == "no_profiles" ? "缺少" : "验证失败";
+            var evidence = codex == "no_profiles" ? "缺少可注册的构建预设" : codex == "needs_registration" ? "可通过「接入 Codex」添加" : codex;
+            readiness.Items.Add(new ListViewItem(new[] { "Codex 接入", state, evidence ?? "等待项目检查" }));
+            readiness.Items.Add(new ListViewItem(new[] { "本地 AI", report.LocalAi ?? "未验证", report.LocalAiEvidence ?? "等待推理检查" }));
+        }
+        finally { readiness.EndUpdate(); }
+        if (readiness.ClientSize.Width > 220) readiness.Columns[2].Width = readiness.ClientSize.Width - 220;
+    }
+
+    private void AddResultRow(string name, ProjectResult result)
+    {
+        var evidence = "尚未运行";
+        if (result != null)
+        {
+            evidence = result.status;
+            if (result.exit_code.HasValue) evidence += " · 退出码 " + result.exit_code.Value;
+            if (!string.IsNullOrWhiteSpace(result.message)) evidence += " · " + result.message.Replace('\n', ' ');
+            else if (result.operation == "probe" && result.tools != null) evidence += " · " + string.Join(", ", result.tools.Keys);
+        }
+        readiness.Items.Add(new ListViewItem(new[] { name, ProjectWorkflow.DescribeStatus(result), evidence }));
+    }
+
+    private async Task CheckLocalAi()
+    {
+        if (!CanAdapt()) throw new InvalidOperationException("请先检查 WSL 环境。");
+        var distro = Current().Name;
+        output.Clear();
+        Log("本地 AI 检查 · " + distro);
+        try
+        {
+            string script;
+            using (var stream = typeof(Manager).Assembly.GetManifestResourceStream("local_ai_check.py"))
+            using (var reader = new StreamReader(stream)) script = reader.ReadToEnd();
+            var raw = (await Wsl.InDistroWithTimeout(distro, 75, "python3", "-B", "-c", script)).RequireSuccess();
+            var info = Workstation.Json.Deserialize<Dictionary<string, object>>(raw);
+            var status = (string)info["status"];
+            report.LocalAi = status == "ok" ? "已满足" :
+                status == "service_unavailable" || status == "no_local_model_loaded" ? "缺少" : "验证失败";
+            report.LocalAiEvidence = status == "service_unavailable" ? "Ollama 本地服务未响应" :
+                status == "no_local_model_loaded" ? "没有已加载的本地模型" : status;
+            Log(report.LocalAiEvidence);
+            Log("CUDA 设备 · " + (info["cuda_devices"] ?? "驱动库不可用"));
+            foreach (var item in new[] { "name", "digest", "context_length", "first_output_ms", "size_vram" })
+                if (info.TryGetValue(item, out var metric)) Log(item + " · " + metric);
+        }
+        catch (Exception error)
+        {
+            report.LocalAi = "验证失败";
+            report.LocalAiEvidence = error.Message;
+            Log(error.Message);
+        }
+        RenderReport();
+    }
+
+    private async Task RunProject(string operation)
+    {
+        var distro = Current();
+        var path = ProjectPath();
+        if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
+        var current = report;
+        output.Clear();
+        var linuxPath = await Wsl.LinuxPath(distro.Name, path);
+        Log(distro.Name + " · " + linuxPath + " · " + profile);
+
+        if (operation != "probe" && current.Probe?.Passed != true)
+        {
+            await RecordProjectOperation(current, distro.Name, linuxPath, profile, "probe");
+            if (current.Probe?.Passed != true) return;
+        }
+        await RecordProjectOperation(current, distro.Name, linuxPath, profile, operation);
+        if (operation == "probe")
+        {
+            packagePlan = null;
+            try { current.Codex = await CheckCodex(distro.Name, path, linuxPath, false); }
+            catch (Exception error) { current.Codex = "check_failed"; Log(error.Message); }
+            RenderReport();
+        }
+    }
+
+    private async Task RefreshPlan(string distro, string path, string profile)
+    {
+        packagePlan = null;
+        var linux = await Wsl.LinuxPath(distro, path);
+        await RecordProjectOperation(report, distro, linux, profile, "probe");
+        if (report.Probe.tools == null || report.Probe.tools.Count == 0) return;
+        packagePlan = PackagePlan.From(Verified(Current())?.DistroId, report.Probe.tools);
+    }
+
+    private async Task PreviewPlan()
+    {
+        var distro = Current().Name;
+        var path = ProjectPath();
+        if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
+        output.Clear();
+        Log("适配计划 · " + distro + " · " + profile);
+        await RefreshPlan(distro, path, profile);
+        if (packagePlan == null) return;
+        if (packagePlan.Present.Length > 0) Log("已满足，跳过 · " + string.Join("、", packagePlan.Present));
+        if (packagePlan.Manual.Length > 0) Log("请手动补齐 · " + string.Join("、", packagePlan.Manual));
+        if (packagePlan.Command == null) Log("没有可应用的包管理变更。");
+        else
+        {
+            Log("目标发行版 · " + distro + " · 需要 sudo");
+            Log("准备执行 · " + packagePlan.Command);
+        }
+    }
+
+    private async Task ApplyPlan()
+    {
+        var approved = packagePlan?.Command;
+        var distro = Current().Name;
+        var path = ProjectPath();
+        if (approved == null || !(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请先生成适配计划。");
+        await RefreshPlan(distro, path, profile);
+        if (packagePlan?.Command != approved)
+        {
+            packagePlan = null;
+            Log("环境已变化，请重新生成适配计划。");
+            return;
+        }
+        if (!Confirm("在 " + distro + " 中执行以下命令？\n\n" + approved)) return;
+        var approvedPlan = packagePlan;
+        report = new ProjectReport { AppliedPackages = packagePlan.Install };
+        packagePlan = null;
+        report.PackageSteps = await approvedPlan.Execute(arguments => RunPackageProcess(distro, arguments));
+        report.PackageExitCode = report.PackageSteps.LastOrDefault(step => step.status != "skipped")?.exit_code;
+        foreach (var step in report.PackageSteps)
+            Log(step.step + " · " + step.status + (step.exit_code.HasValue ? " · 退出码 " + step.exit_code.Value : ""));
+        await RefreshPlan(distro, path, profile);
+        report.PendingPackages = packagePlan?.Install;
+        Log(packagePlan == null ? "复检未取得软件包状态。" :
+            packagePlan.Command == null ? "已完成复检。" : "仍有待处理的软件包，请重新查看适配计划。");
+        packagePlan = null;
+    }
+
+    private Task ExportReport()
+    {
+        var path = ProjectPath();
+        if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
+        using (var dialog = new SaveFileDialog { FileName = "workstation-report.json", Filter = "JSON 报告 (*.json)|*.json", DefaultExt = "json" })
+        {
+            if (dialog.ShowDialog(this) == DialogResult.OK)
+            {
+                File.WriteAllText(dialog.FileName, report.ToJson(new DirectoryInfo(path).Name, Current().Name, profile));
+                Log("已导出项目就绪报告。");
+            }
+        }
+        return Task.CompletedTask;
+    }
+
+    private async Task RecordProjectOperation(ProjectReport current, string distro, string path, string profile, string operation)
+    {
+        ProjectResult result;
+        try { result = await ProjectWorkflow.Execute(distro, path, profile, operation); }
+        catch (Exception error)
+        {
+            result = new ProjectResult { operation = operation, status = "launch_failed", message = error.Message };
+        }
+        current.Record(result);
+        Log(operation + " · " + result.status + (result.exit_code.HasValue ? " · 退出码 " + result.exit_code.Value : ""));
+        if (!string.IsNullOrWhiteSpace(result.message)) Log(result.message);
+        if (!string.IsNullOrWhiteSpace(result.build_dir)) Log("构建目录 · " + result.build_dir);
+        foreach (var step in result.steps ?? new ProjectStep[0])
+        {
+            if (!string.IsNullOrWhiteSpace(step.stdout)) Log(step.stdout);
+            if (!string.IsNullOrWhiteSpace(step.stderr)) Log(step.stderr);
+        }
+        RenderReport();
     }
 
     private Distro Current()
@@ -304,6 +546,11 @@ internal sealed class Manager : Form
         var ready = CanAdapt();
         if (!ready) stages.SelectedIndex = 0;
         adaptButton.Enabled = !busy && ready;
+        probeButton.Enabled = buildButton.Enabled = testButton.Enabled = !busy && ready && profiles.SelectedItem != null;
+        planButton.Enabled = probeButton.Enabled;
+        applyButton.Enabled = planButton.Enabled && packagePlan?.Command != null;
+        localAiButton.Enabled = !busy && ready;
+        exportButton.Enabled = probeButton.Enabled;
         editorButton.Enabled = !busy && ready;
         ollamaButton.Enabled = !busy && ready && check.OllamaReady;
         toolsButton.Enabled = !busy && check != null && !check.BasicToolsReady && Workstation.ToolInstallCommand(check.DistroId) != null;
@@ -313,10 +560,12 @@ internal sealed class Manager : Form
         else if (!check.PythonReady) checkStatus.Text = selected.Name + " 的 Codex 适配需要 Python 3.11 或更新版本。";
         else if (!check.BasicToolsReady) checkStatus.Text = selected.Name + " 已检查。可补齐基础工具，或使用项目已有的工具链。";
         else checkStatus.Text = selected.Name + " 已完成初始检查。可前往「项目与 AI 适配」。";
+        RenderReport();
     }
 
     private async Task CheckEnvironment()
     {
+        ResetReport();
         output.Clear();
         var distro = distros.SelectedItems.Count == 0 ? null : Current();
         if (distro != null) checks.Remove(distro.Name);
@@ -349,15 +598,21 @@ internal sealed class Manager : Form
         if (command == null) throw new InvalidOperationException("请先检查该发行版。此发行版可使用其原有的包管理工具。");
         if (!Confirm("在 " + distro.Name + " 中运行以下包管理命令？\n\n" + command + "\n\n命令在终端中运行，可在那里输入 sudo 密码。")) return;
         checks.Remove(distro.Name);
-        var start = Wsl.StartInfo(Wsl.Exe, new[] { "-d", distro.Name, "--cd", "~", "--exec", "sh", "-c", command });
+        var exit = await RunPackageProcess(distro.Name, new[] { "sh", "-c", command });
+        if (exit != 0) throw new InvalidOperationException("包管理命令退出码 " + exit + "。请查看终端或重新检查环境。");
+        if (distros.SelectedItems.Count > 0 && Current().Name == distro.Name) await CheckEnvironment();
+        else Log("基础工具安装完成。请重新选择并检查 " + distro.Name + "。");
+    }
+
+    private static async Task<int> RunPackageProcess(string distro, string[] arguments)
+    {
+        var start = Wsl.StartInfo(Wsl.Exe, new[] { "-d", distro, "--cd", "~", "--exec" }.Concat(arguments));
         start.UseShellExecute = true;
         using (var process = Process.Start(start))
         {
             await Task.Run(() => process.WaitForExit());
-            if (process.ExitCode != 0) throw new InvalidOperationException("包管理命令退出码 " + process.ExitCode + "。请查看终端或重新检查环境。");
+            return process.ExitCode;
         }
-        if (distros.SelectedItems.Count > 0 && Current().Name == distro.Name) await CheckEnvironment();
-        else Log("基础工具安装完成。请重新选择并检查 " + distro.Name + "。");
     }
 
     private async Task RefreshList()
@@ -474,30 +729,44 @@ internal sealed class Manager : Form
     private async Task Adapt()
     {
         var distro = Current();
-        if (!CanAdapt()) throw new InvalidOperationException("请先完成所选发行版的初始检查。项目适配需要 WSL 2 和 Python 3.11。");
-        var path = Path.GetFullPath(workspace.Text.Trim());
-        if (!Workstation.IsProject(path)) throw new InvalidOperationException("请选择包含 workstation.json 和工具脚本的项目根目录。");
+        var path = ProjectPath();
         output.Clear();
         var linuxPath = await Wsl.LinuxPath(distro.Name, path);
         Log("项目路径  ·  " + linuxPath);
-        var profiles = await Workstation.AvailableProfiles(distro.Name, path, linuxPath, Log);
-        if (profiles.Length == 0) { Log("没有可用的项目构建预设。"); return; }
-        var helper = await Wsl.LinuxPath(distro.Name, Path.Combine(AppDirectory, "register_codex.py"));
-        var home = Environment.GetEnvironmentVariable("CODEX_HOME");
-        if (string.IsNullOrWhiteSpace(home)) home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
-        var config = await Wsl.LinuxPath(distro.Name, Path.GetFullPath(Path.Combine(home, "config.toml")));
-        var prefix = new[] { "python3", "-B", helper };
-        var args = new[] { config, distro.Name, linuxPath }.Concat(profiles);
-        var result = (await Wsl.InDistro(distro.Name, prefix.Concat(new[] { "--check" }).Concat(args).ToArray())).RequireSuccess().Trim();
-        if (result == "needs_registration")
-        {
-            if (!Confirm("将可用预设 " + string.Join("、", profiles) + " 注册到当前 Windows 用户的 Codex？已有配置会保留。")) return;
-            result = (await Wsl.InDistro(distro.Name, prefix.Concat(args).ToArray())).RequireSuccess().Trim();
-        }
+        report.Codex = await CheckCodex(distro.Name, path, linuxPath, true);
+        var result = report.Codex;
         if (result == "already_registered") Log("Codex 已适配当前工作区和预设。");
         else if (result == "registered") Log("Codex 接入已保存。重启 Codex 后在项目会话中使用。");
         else if (result == "registration_conflict") Log("Codex 中已有不同的工作站注册，已保留该配置。请检查现有注册。");
-        else throw new InvalidOperationException("Codex 适配返回未知结果。");
+        else if (result == "no_profiles") Log("没有可用的项目构建预设。");
+        else if (result != "needs_registration") throw new InvalidOperationException("Codex 适配返回未知结果。");
+        RenderReport();
+    }
+
+    private string ProjectPath()
+    {
+        if (!CanAdapt()) throw new InvalidOperationException("请先完成所选发行版的初始检查。项目适配需要 WSL 2 和 Python 3.11。");
+        var path = Path.GetFullPath(workspace.Text.Trim());
+        if (!Workstation.IsProject(path)) throw new InvalidOperationException("请选择包含 workstation.json 和工具脚本的项目根目录。");
+        return path;
+    }
+
+    private async Task<string> CheckCodex(string distro, string path, string linuxPath, bool register)
+    {
+        var available = await Workstation.AvailableProfiles(distro, path, linuxPath, Log);
+        if (available.Length == 0) return "no_profiles";
+        var helper = await Wsl.LinuxPath(distro, Path.Combine(AppDirectory, "register_codex.py"));
+        var home = Environment.GetEnvironmentVariable("CODEX_HOME");
+        if (string.IsNullOrWhiteSpace(home)) home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+        var config = await Wsl.LinuxPath(distro, Path.GetFullPath(Path.Combine(home, "config.toml")));
+        var prefix = new[] { "python3", "-B", helper };
+        var args = new[] { config, distro, linuxPath }.Concat(available);
+        var result = (await Wsl.InDistro(distro, prefix.Concat(new[] { "--check" }).Concat(args).ToArray())).RequireSuccess().Trim();
+        if (register && result == "needs_registration" && Confirm("将可用预设 " + string.Join("、", available) + " 注册到当前 Windows 用户的 Codex？已有配置会保留。"))
+        {
+            result = (await Wsl.InDistro(distro, prefix.Concat(args).ToArray())).RequireSuccess().Trim();
+        }
+        return result;
     }
 
     private Task PickProject()

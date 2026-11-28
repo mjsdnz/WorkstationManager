@@ -1,8 +1,10 @@
 """Run the project-defined workstation operations and emit a versioned JSON result."""
 
 import argparse
+import hashlib
 import json
 import locale
+import os
 from pathlib import Path
 import platform
 import re
@@ -34,6 +36,8 @@ def load_profile(workspace, name):
     profile = profiles[name]
     if not isinstance(profile, dict) or not string_list(profile.get("tools")):
         raise ValueError("Profile must declare a nonempty list of tools")
+    if "required_paths" in profile and not string_list(profile["required_paths"]):
+        raise ValueError("required_paths must contain nonempty relative paths")
     for operation in ("build", "test"):
         commands = profile.get(operation)
         if not isinstance(commands, list) or not commands or not all(string_list(argv) for argv in commands):
@@ -41,6 +45,24 @@ def load_profile(workspace, name):
         if any(argv[0] not in profile["tools"] for argv in commands):
             raise ValueError(f"Each {operation} executable must be declared in tools")
     return profile
+
+
+def workspace_path(workspace, path):
+    candidate = Path(path)
+    resolved = (workspace / candidate).resolve()
+    if candidate.anchor or not resolved.is_relative_to(workspace) or resolved == workspace:
+        raise ValueError("Configured path must resolve inside the workspace")
+    return resolved
+
+
+def target_suffix(system):
+    distro = os.environ.get("WSL_DISTRO_NAME", "") if system == "Linux" else ""
+    if not distro:
+        return system.lower()
+    name = distro.casefold()
+    slug = re.sub(r"[^a-z0-9.-]+", "-", name).strip(".-")[:32] or "distro"
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    return f"linux-wsl-{slug}-{digest}"
 
 
 def output_tail(stream):
@@ -71,11 +93,11 @@ def perform(workspace, operation, profile_name, timeout):
     try:
         workspace = workspace.resolve()
         profile = load_profile(workspace, profile_name)
-        build_dir = Path("build") / "workstation" / f"{profile_name}-{system.lower()}"
-        resolved_build_dir = (workspace / build_dir).resolve()
-        if not resolved_build_dir.is_relative_to(workspace) or resolved_build_dir == workspace:
-            raise ValueError("Build directory must resolve inside the workspace")
+        build_dir = Path("build") / "workstation" / f"{profile_name}-{target_suffix(system)}"
+        resolved_build_dir = workspace_path(workspace, build_dir)
         result["build_dir"] = build_dir.as_posix()
+        missing_paths = [path for path in profile.get("required_paths", [])
+                         if not workspace_path(workspace, path).exists()]
     except PermissionError as error:
         return dict(result, status="permission_denied", message=str(error))
     except (OSError, RuntimeError, ValueError) as error:
@@ -85,8 +107,13 @@ def perform(workspace, operation, profile_name, timeout):
     resolved_tools = {name: shutil.which(name) for name in profile["tools"]}
     result["tools"] = {name: path is not None for name, path in resolved_tools.items()}
     missing = [name for name, path in resolved_tools.items() if path is None]
-    if missing:
-        return dict(result, status="dependency_missing", message="Tools missing from PATH: " + ", ".join(missing))
+    if missing or missing_paths:
+        problems = []
+        if missing:
+            problems.append("Tools missing from PATH: " + ", ".join(missing))
+        if missing_paths:
+            problems.append("Workspace files missing: " + ", ".join(missing_paths))
+        return dict(result, status="dependency_missing", message="\n".join(problems))
     if operation == "probe":
         return dict(result, status="ok")
     if operation == "test" and not resolved_build_dir.is_dir():

@@ -1,10 +1,12 @@
 """Contract tests for the workstation operation entry point."""
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from workstation import perform
 
@@ -56,6 +58,32 @@ class WorkstationContractTest(unittest.TestCase):
         self.write_profile([[sys.executable, "-c", "import time; time.sleep(5)"]])
         result = perform(self.workspace, "build", "example", 1)
         self.assertEqual((result["status"], result["exit_code"]), ("timeout", None))
+
+    def test_required_paths_are_checked_by_probe_and_build(self):
+        self.write_profile([[sys.executable, "-c", "raise SystemExit(8)"]])
+        manifest = self.workspace / "workstation.json"
+        config = json.loads(manifest.read_text(encoding="utf-8"))
+        config["profiles"]["example"]["required_paths"] = ["external/dependency.hpp"]
+        manifest.write_text(json.dumps(config), encoding="utf-8")
+        for operation in ("probe", "build"):
+            result = perform(self.workspace, operation, "example", 10)
+            self.assertEqual((result["status"], result["steps"]), ("dependency_missing", []))
+            self.assertIn("external/dependency.hpp", result["message"])
+        (self.workspace / "external").mkdir()
+        (self.workspace / "external/dependency.hpp").touch()
+        self.assertEqual(perform(self.workspace, "probe", "example", 10)["status"], "ok")
+
+    def test_wsl_distributions_do_not_reuse_build_results(self):
+        create = "from pathlib import Path; Path('{build_dir}').mkdir(parents=True)"
+        self.write_profile([[sys.executable, "-c", create]])
+        with patch("workstation.platform.system", return_value="Linux"):
+            with patch.dict(os.environ, {"WSL_DISTRO_NAME": "Arch Linux"}):
+                arch = perform(self.workspace, "build", "example", 10)
+            with patch.dict(os.environ, {"WSL_DISTRO_NAME": "Arch-Linux"}):
+                other = perform(self.workspace, "test", "example", 10)
+        self.assertEqual(arch["status"], "ok")
+        self.assertEqual(other["status"], "precondition_failed")
+        self.assertNotEqual(arch["build_dir"], other["build_dir"])
 
 
 if __name__ == "__main__":

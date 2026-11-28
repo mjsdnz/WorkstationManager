@@ -27,6 +27,8 @@ powershell -NoProfile -File .\windows\Build.ps1
 
 `tools/workstation.py` 需要 Python 3.9 或更新版本，使用项目根目录 `workstation.json` 声明的预设。构建和测试使用同一个预设。WSL 可使用 `make-gcc`、`make-clang` 或 `cmake`，Windows 可在初始化工具链后使用 `cmake`。
 
+预设可声明 `required_paths`，例如子模块内的构建入口。探测会报告缺少的工作区文件。WSL 构建输出按发行版和预设分开，旧版共用目录中的产物需要在新版重新构建一次。
+
 ```sh
 python3 tools/workstation.py probe --profile make-gcc
 python3 tools/workstation.py build --profile make-gcc
@@ -46,4 +48,4 @@ default_tools_approval_mode = "writes"
 
 ## 开发方向
 
-优先实现项目就绪报告、可预览的适配计划与实际构建和测试验收。具体目标见 [路线图](ROADMAP.md)。公开发布和商业分发的许可证待权利人确定。
+桌面界面已接入项目就绪报告、适配计划预览与复检、本地 Ollama 检查和 JSON 报告导出。后续目标见 [路线图](ROADMAP.md)。公开发布和商业分发的许可证待权利人确定。

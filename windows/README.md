@@ -8,13 +8,17 @@ Windows 桌面应用，用于管理 WSL、接入项目工具链和准备本地 A
 2. 可以直接使用。需要从开始菜单启动时，点「安装到本机」并确认。管理器会安装到当前用户的 `%LOCALAPPDATA%\ProjectFoundation\WorkstationManager`，并在开始菜单创建「开发工作站管理器」快捷方式。
 3. 启动后进入 WSL 管理面板，自动读取已安装的发行版列表。可刷新、打开终端、停止、设为默认、从官方目录安装其他发行版或更新 WSL。安装和更新使用 Windows 权限提示，首次安装可能需要重启和初始化 Linux 用户。
 4. 选中要使用的发行版，点击「检查 WSL 环境」，查看 WSL 版本、构建工具、WSLg、GPU 设备和 Ollama。每个发行版需分别检查。Arch、Ubuntu、Debian 和 Fedora 缺少基础工具时，确认后可从「补齐基础工具」使用其系统包管理器安装。新装发行版应先打开终端完成初次初始化。
-5. 通过 WSL 2 和 Python 3.11 检查后，打开「项目与 AI 适配」，选择可信项目，点击「一键适配」。管理器执行项目探测脚本并检查 `workstation.json` 中的可用预设。有效的 Codex MCP 注册会直接复用，缺少时需确认后追加。Codex 重新加载后可使用 `probe`、`build`、`test`。
-6. 「打开 VS Code」使用选定发行版打开项目。「启动 Ollama」用于已有 Ollama 的发行版，以本机回环地址启动服务。本地模型和付费云端模型由用户分别选择和配置。
+5. 通过 WSL 2 和 Python 3.11 检查后，打开「项目与 AI 适配」，选择可信项目和构建预设。用「检查项目」「构建」「测试」查看就绪状态和证据。只有选定项目和预设的真实构建、测试通过后，报告才显示项目已就绪。切换项目、发行版或预设会重新开始验收。
+6. 「适配计划」会列出检测到的工具、缺少的软件包和需手动处理的项。在 Arch、Debian、Ubuntu 和 Fedora 上，应用已预览的工具计划前会显示命令并征求确认。每一步独立记录退出码，步骤失败后余下步骤标记为跳过，管理器会重新检查待处理的项。Git 子模块等项目文件需按相应项目说明补齐。
+7. 「接入 Codex」复用已有注册，确认后可追加新注册。「打开 VS Code」使用选定发行版打开项目。「检查本地 AI」分别报告 CUDA 设备和 Ollama 状态。已有本地模型加载时，会发送固定测试提示词并记录首个输出耗时、上下文长度和显存占用。参阅 [Ollama 生成接口](https://docs.ollama.com/api/generate) 和 [运行模型列表](https://docs.ollama.com/api/ps)。
+8. 「导出报告」保存当前项目与发行版的状态、退出码和包计划回执。详细日志留在界面中，导出文件使用项目名称和预设标识。
 
 用户可在任意发行版使用自己的工作区。项目需要提供 `workstation.json`、`tools/workstation.py` 和 `tools/workstation_mcp.py`。若从 WSL 文件系统选择工作区，目录的发行版须与左侧所选相同。
 
 ## 从源码构建
 
 在仓库根目录运行 `powershell -NoProfile -File .\windows\Build.ps1`。构建产物在 `build/windows-manager`，压缩包在 `dist/WorkstationManager-Windows.zip`。项目没有外部 NuGet 依赖。
+
+构建后运行 `powershell -NoProfile -File .\windows\Test-Workflow.ps1`，可验证各发行版的包计划和中途失败后的逐步回执。`python -B -m unittest discover -s tools` 可运行 CLI、MCP 和本地 AI 通信测试。测试包计划使用模拟执行器，本地 AI 通信测试使用临时回环服务。
 
 窗口只负责选择、确认、展示。WSL 适配层使用参数数组处理发行版与路径。项目探测和 Codex 工具均复用 `workstation.json` 中的 v1 契约。安装、配置变更和停止操作经界面确认后执行。
