@@ -35,6 +35,7 @@ internal sealed class ProjectReport
     internal string Codex { get; set; }
     internal string LocalAi { get; set; }
     internal string LocalAiEvidence { get; set; }
+    private Dictionary<string, object> localAiDetails;
     internal int? PackageExitCode { get; set; }
     internal string[] AppliedPackages { get; set; }
     internal string[] PendingPackages { get; set; }
@@ -51,13 +52,20 @@ internal sealed class ProjectReport
         }
     }
 
+    internal void RecordLocalAi(string backend, Dictionary<string, object> result)
+    {
+        localAiDetails = new Dictionary<string, object> { { "backend", backend } };
+        foreach (var key in new[] { "status", "name", "digest", "context_length", "first_output_ms", "size_vram" })
+            if (result.TryGetValue(key, out var value)) localAiDetails[key] = value;
+    }
+
     internal string ToJson(string project, string distro, string profile)
     {
         return Workstation.Json.Serialize(new
         {
             version = 1, project, distro, profile, ready = Ready,
             probe = Summary(Probe), build = Summary(Build), test = Summary(Test),
-            codex = Codex, local_ai = LocalAi,
+            codex = Codex, local_ai = LocalAi, local_ai_details = localAiDetails,
             package_plan = new { exit_code = PackageExitCode, started = AppliedPackages, pending = PendingPackages, steps = PackageSteps }
         });
     }

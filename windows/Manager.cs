@@ -108,6 +108,7 @@ internal sealed class Manager : Form
     private Button installPlugin;
     private Button sourcePlugin;
     private Button stopPlugin;
+    private Button modelsPlugin;
     private ProjectReport report = new ProjectReport();
     private PackagePlan packagePlan;
     private readonly Dictionary<string, EnvironmentCheck> checks = new Dictionary<string, EnvironmentCheck>(StringComparer.OrdinalIgnoreCase);
@@ -306,6 +307,7 @@ internal sealed class Manager : Form
         Add(actions, "检测插件", "检测可选插件", RefreshPlugins);
         usePlugin = Add(actions, "使用", "使用插件", UsePlugin);
         stopPlugin = Add(actions, "停止服务", "停止本次启动的 Ollama", StopPlugin);
+        modelsPlugin = Add(actions, "模型…", "查看 Ollama 本地模型", ShowOllamaModels);
         togglePlugin = Add(actions, "停用", "修改插件偏好", TogglePlugin);
         installPlugin = Add(actions, "WinGet 安装", "安装可选插件", InstallPlugin);
         sourcePlugin = Add(actions, "官方来源", "打开官方来源", OpenPluginSource);
@@ -358,6 +360,8 @@ internal sealed class Manager : Form
         usePlugin.Enabled = !busy && enabled && (plugin?.Installed == true || plugin?.ServiceVersion != null) &&
             (plugin.Id == "ollama-windows" || CanAdapt());
         stopPlugin.Enabled = !busy && plugin?.Id == "ollama-windows" && IsActive(ownedOllama);
+        modelsPlugin.Enabled = !busy && enabled && plugin?.ServiceVersion != null &&
+            (plugin.Id == "ollama-windows" || plugin.Id == "ollama-wsl" && CanAdapt());
     }
 
     private async Task RefreshPlugins()
@@ -448,6 +452,40 @@ internal sealed class Manager : Form
         await Task.Run(() => ownedOllama.WaitForExit(5000));
         if (ownedOllama.HasExited) { ownedOllama.Dispose(); ownedOllama = null; }
         await RefreshPlugins();
+    }
+
+    private async Task ShowOllamaModels()
+    {
+        var plugin = SelectedPlugin();
+        if (plugin == null || !pluginPreferences.Enabled(plugin.Id) || plugin.ServiceVersion == null) return;
+        var windows = plugin.Id == "ollama-windows";
+        if (!windows && (plugin.Id != "ollama-wsl" || !CanAdapt())) return;
+        var target = windows ? "Windows" : Current().Name;
+        var inventory = windows ? await PluginCatalog.ListWindowsOllama() :
+            Workstation.Json.Deserialize<OllamaInventory>((await Wsl.InDistroWithTimeout(target, 65,
+                "python3", "-B", "-c", LocalAiScript(), "--models")).RequireSuccess());
+        if (inventory?.status != "ok")
+        {
+            Log("Ollama · " + target + " · 无法读取模型列表（" + (inventory?.status ?? "invalid_response") + "）");
+            return;
+        }
+        OllamaModel model;
+        using (var dialog = new OllamaModelsDialog(target, inventory.models ?? new OllamaModel[0], Font))
+            model = dialog.ShowDialog(this) == DialogResult.OK ? dialog.SelectedModel : null;
+        if (model == null) return;
+        if (!model.loaded && !Confirm("加载并测试 " + target + " 已安装的模型「" + model.name + "」？此操作会使用本机内存或显存。")) return;
+        output.Clear();
+        Log("Ollama · " + target + " · " + model.name);
+        var result = windows ? await PluginCatalog.CheckWindowsOllamaModel(model.name) :
+            Workstation.Json.Deserialize<Dictionary<string, object>>((await Wsl.InDistroWithTimeout(target, 100,
+                "python3", "-B", "-c", LocalAiScript(), "--model", model.name)).RequireSuccess());
+        var status = (string)result["status"];
+        report.LocalAi = status == "ok" ? "已满足" : status == "service_unavailable" || status == "model_not_installed" ? "缺少" : "验证失败";
+        report.LocalAiEvidence = target + " · " + model.name + " · " + status;
+        report.RecordLocalAi(target, result);
+        Log(report.LocalAiEvidence);
+        LogLocalAiMetrics(result);
+        RenderReport();
     }
 
     private async Task InstallPlugin()
@@ -610,16 +648,23 @@ internal sealed class Manager : Form
                 status == "no_local_model_loaded" ? backend + " 没有已加载的本地模型" :
                 status == "disabled" ? "两项 Ollama 插件均已停用" : backend + " · " + status;
             Log(report.LocalAiEvidence);
-            foreach (var item in new[] { "name", "digest", "context_length", "first_output_ms", "size_vram" })
-                if (info.TryGetValue(item, out var metric)) Log(item + " · " + metric);
+            report.RecordLocalAi(backend, info);
+            LogLocalAiMetrics(info);
         }
         catch (Exception error)
         {
             report.LocalAi = "验证失败";
             report.LocalAiEvidence = error.Message;
+            report.RecordLocalAi("WSL", new Dictionary<string, object> { { "status", "launch_failed" } });
             Log(error.Message);
         }
         RenderReport();
+    }
+
+    private void LogLocalAiMetrics(Dictionary<string, object> info)
+    {
+        foreach (var item in new[] { "name", "digest", "context_length", "first_output_ms", "size_vram" })
+            if (info.TryGetValue(item, out var metric)) Log(item + " · " + metric);
     }
 
     private async Task RunProject(string operation)

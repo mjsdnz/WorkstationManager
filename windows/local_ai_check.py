@@ -44,19 +44,13 @@ def cuda_devices():
     return count.value
 
 
-def check_model(send=request):
-    try:
-        with send("/api/ps") as response:
-            inventory = json.load(response)
-    except (OSError, URLError):
-        return {"status": "service_unavailable"}
-    except (TypeError, ValueError):
-        return {"status": "invalid_response"}
-
+def local_records(path, send):
+    with send(path) as response:
+        inventory = json.load(response)
     models = inventory.get("models") if isinstance(inventory, dict) else None
     if not isinstance(models, list):
-        return {"status": "invalid_response"}
-    candidates = []
+        raise ValueError("Expected a model list")
+    result = {}
     for model in models:
         if not isinstance(model, dict):
             continue
@@ -64,12 +58,48 @@ def check_model(send=request):
         if (isinstance(name, str) and name and not name.lower().endswith(("-cloud", ":cloud"))
                 and not model.get("remote_host") and not model.get("remote_model")
                 and model.get("digest") and type(model.get("size")) is int and model["size"] > 0):
-            candidates.append(model)
+            result[name] = model
+    return result
+
+
+def list_models(send=request):
+    try:
+        installed = local_records("/api/tags", send)
+        loaded = local_records("/api/ps", send)
+    except (OSError, URLError):
+        return {"status": "service_unavailable", "models": []}
+    except (TypeError, ValueError):
+        return {"status": "invalid_response", "models": []}
+    return {"status": "ok", "models": [
+        {"name": name, "size": installed[name]["size"],
+         "loaded": loaded.get(name, {}).get("digest") == installed[name]["digest"]}
+        for name in sorted(installed)
+    ]}
+
+
+def check_model(send=request, selected=None):
+    try:
+        loaded = local_records("/api/ps", send)
+        if selected is not None:
+            installed = local_records("/api/tags", send)
+            if selected not in installed:
+                return {"status": "model_not_installed"}
+            candidates = {selected: installed[selected]}
+        else:
+            candidates = loaded
+    except (OSError, URLError):
+        return {"status": "service_unavailable"}
+    except (TypeError, ValueError):
+        return {"status": "invalid_response"}
     if not candidates:
         return {"status": "no_local_model_loaded"}
 
-    model = min(candidates, key=lambda item: item["name"])
+    model = candidates[min(candidates)]
+    active = loaded.get(model["name"], {})
+    already_loaded = active.get("digest") == model["digest"]
     result = {key: model[key] for key in ("name", "digest", "context_length", "size_vram") if key in model}
+    if already_loaded:
+        result.update({key: active[key] for key in ("context_length", "size_vram") if key in active})
     data = {
         "model": model["name"], "prompt": 'Reply with the JSON object {"status":"ready"}.',
         "stream": True, "options": {"temperature": 0, "num_predict": 32},
@@ -77,6 +107,7 @@ def check_model(send=request):
     }
     start = time.monotonic()
     parts = []
+    success = False
     try:
         with send("/api/generate", data) as response:
             for line in response:
@@ -90,12 +121,18 @@ def check_model(send=request):
                     if sum(map(len, parts)) > 4096:
                         break
                 if item.get("done"):
-                    if json.loads("".join(parts)) == {"status": "ready"}:
-                        return dict(result, status="ok")
+                    success = json.loads("".join(parts)) == {"status": "ready"}
                     break
     except (OSError, URLError, ValueError, TypeError, AttributeError):
         pass
-    return dict(result, status="inference_failed")
+    if success and selected is not None and not already_loaded:
+        try:
+            new_load = local_records("/api/ps", send).get(selected, {})
+            if new_load.get("digest") == model["digest"]:
+                result.update({key: new_load[key] for key in ("context_length", "size_vram") if key in new_load})
+        except (OSError, ValueError, TypeError):
+            pass
+    return dict(result, status="ok" if success else "inference_failed")
 
 
 if __name__ == "__main__":
@@ -108,5 +145,9 @@ if __name__ == "__main__":
         print(json.dumps({"version": version}))
     elif sys.argv[1:] == ["--cuda-only"]:
         print(json.dumps({"status": "disabled", "cuda_devices": cuda_devices()}))
+    elif sys.argv[1:] == ["--models"]:
+        print(json.dumps(list_models()))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--model":
+        print(json.dumps(check_model(selected=sys.argv[2])))
     else:
         print(json.dumps(dict(check_model(), cuda_devices=cuda_devices())))

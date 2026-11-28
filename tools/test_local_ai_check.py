@@ -38,6 +38,41 @@ class LocalAiCheckTest(unittest.TestCase):
 
         self.assertEqual(local_ai.check_model(send)["status"], "no_local_model_loaded")
 
+    def test_discovery_distinguishes_installed_files_from_the_loaded_revision(self):
+        installed = [{"name": "one", "digest": "current", "size": 41},
+                     {"name": "two", "digest": "other", "size": 42},
+                     {"name": "remote:cloud", "digest": "remote", "size": 43}]
+        active = [{"name": "one", "digest": "old", "size": 41}, installed[1]]
+
+        def send(path, body=None):
+            self.assertNotEqual(path, "/api/generate")
+            return BytesIO(json.dumps({"models": installed if path == "/api/tags" else active}).encode())
+
+        result = local_ai.list_models(send)
+        self.assertEqual(result, {"status": "ok", "models": [
+            {"name": "one", "size": 41, "loaded": False}, {"name": "two", "size": 42, "loaded": True},
+        ]})
+        self.assertEqual(local_ai.check_model(send, selected="remote:cloud")["status"], "model_not_installed")
+        self.assertEqual(local_ai.check_model(send, selected="missing")["status"], "model_not_installed")
+
+    def test_selected_installed_model_can_be_loaded_then_measured(self):
+        model = {"name": "cold", "digest": "local", "size": 80}
+        calls = []
+
+        def send(path, body=None):
+            calls.append(path)
+            if path == "/api/tags":
+                return BytesIO(json.dumps({"models": [model]}).encode())
+            if path == "/api/ps":
+                active = [dict(model, context_length=2048, size_vram=64)] if "/api/generate" in calls else []
+                return BytesIO(json.dumps({"models": active}).encode())
+            self.assertEqual(body["model"], "cold")
+            return BytesIO(json.dumps({"response": '{"status":"ready"}', "done": True}).encode())
+
+        result = local_ai.check_model(send, selected="cold")
+        self.assertEqual((result["status"], result["size_vram"], result["context_length"]), ("ok", 64, 2048))
+        self.assertEqual(calls, ["/api/ps", "/api/tags", "/api/generate", "/api/ps"])
+
     def test_unavailable_service_is_reported(self):
         def send(path, body=None):
             raise ConnectionRefusedError()

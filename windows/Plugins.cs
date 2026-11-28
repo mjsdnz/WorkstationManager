@@ -73,6 +73,21 @@ internal sealed class PluginPreferences
     }
 }
 
+internal sealed class OllamaModel
+{
+    public OllamaModel() { }
+    public string name { get; set; }
+    public long size { get; set; }
+    public bool loaded { get; set; }
+}
+
+internal sealed class OllamaInventory
+{
+    public OllamaInventory() { }
+    public string status { get; set; }
+    public OllamaModel[] models { get; set; }
+}
+
 internal static class PluginCatalog
 {
     internal static PluginEntry[] Create()
@@ -154,37 +169,82 @@ internal static class PluginCatalog
         throw new IOException("Ollama API returned an unexpected response.");
     }
 
-    internal static string LoadedLocalModel(IEnumerable<Dictionary<string, object>> models)
+    private static bool IsLocalModel(Dictionary<string, object> model)
     {
-        return models.Where(model => model.TryGetValue("name", out var name) && name is string label &&
+        return model.TryGetValue("name", out var name) && name is string label &&
                 label.Length > 0 && !label.EndsWith("-cloud", StringComparison.OrdinalIgnoreCase) &&
                 !label.EndsWith(":cloud", StringComparison.OrdinalIgnoreCase) &&
                 (!model.TryGetValue("remote_host", out var host) || string.IsNullOrEmpty(Convert.ToString(host))) &&
                 (!model.TryGetValue("remote_model", out var remote) || string.IsNullOrEmpty(Convert.ToString(remote))) &&
                 model.TryGetValue("digest", out var digest) && digest is string hash && hash.Length > 0 &&
-                model.TryGetValue("size", out var size) && long.TryParse(Convert.ToString(size), out var bytes) && bytes > 0)
+                model.TryGetValue("size", out var size) && long.TryParse(Convert.ToString(size), out var bytes) && bytes > 0;
+    }
+
+    internal static string LoadedLocalModel(IEnumerable<Dictionary<string, object>> models)
+    {
+        return models.Where(IsLocalModel)
             .Select(model => (string)model["name"]).OrderBy(name => name, StringComparer.Ordinal).FirstOrDefault();
     }
 
     internal static Task<Dictionary<string, object>> CheckWindowsOllama(int port = 11434)
+    {
+        return CheckWindowsOllamaModel(null, port);
+    }
+
+    private static Dictionary<string, Dictionary<string, object>> ReadLocalModels(string path, int port)
+    {
+        Dictionary<string, object> inventory;
+        using (var reader = WindowsOllamaRequest(path, 2500, port: port))
+            inventory = Workstation.Json.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+        if (inventory == null || !inventory.TryGetValue("models", out var records) || !(records is System.Collections.IEnumerable items) || records is string)
+            throw new InvalidDataException("Expected a model list.");
+        var result = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+        foreach (var model in items.OfType<Dictionary<string, object>>().Where(IsLocalModel)) result[(string)model["name"]] = model;
+        return result;
+    }
+
+    internal static Task<OllamaInventory> ListWindowsOllama(int port = 11434)
+    {
+        return Task.Run(() =>
+        {
+            var result = new OllamaInventory { status = "service_unavailable", models = new OllamaModel[0] };
+            try
+            {
+                var installed = ReadLocalModels("/api/tags", port);
+                var loaded = ReadLocalModels("/api/ps", port);
+                result.models = installed.OrderBy(model => model.Key, StringComparer.Ordinal).Select(model => new OllamaModel
+                {
+                    name = model.Key, size = Convert.ToInt64(model.Value["size"]),
+                    loaded = loaded.TryGetValue(model.Key, out var active) && Equals(active["digest"], model.Value["digest"])
+                }).ToArray();
+                result.status = "ok";
+            }
+            catch (WebException error) { error.Response?.Dispose(); }
+            catch (InvalidDataException) { result.status = "invalid_response"; }
+            catch (IOException) { }
+            catch (ArgumentException) { result.status = "invalid_response"; }
+            catch (InvalidOperationException) { result.status = "invalid_response"; }
+            return result;
+        });
+    }
+
+    internal static Task<Dictionary<string, object>> CheckWindowsOllamaModel(string selected, int port = 11434)
     {
         return Task.Run(() =>
         {
             var result = new Dictionary<string, object> { { "status", "service_unavailable" } };
             try
             {
-                Dictionary<string, object> inventory;
-                using (var reader = WindowsOllamaRequest("/api/ps", 2500, port: port))
-                    inventory = Workstation.Json.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
-                result["status"] = "no_local_model_loaded";
-                if (inventory == null || !inventory.TryGetValue("models", out var records) || !(records is System.Collections.IEnumerable items))
-                    return result;
-                var models = items.OfType<Dictionary<string, object>>().ToArray();
-                var name = LoadedLocalModel(models);
+                var loaded = ReadLocalModels("/api/ps", port);
+                var candidates = selected == null ? loaded : ReadLocalModels("/api/tags", port);
+                result["status"] = selected == null ? "no_local_model_loaded" : "model_not_installed";
+                var name = selected ?? LoadedLocalModel(candidates.Values);
                 if (name == null) return result;
-                var model = models.First(record => record.TryGetValue("name", out var label) && Equals(label, name));
-                foreach (var key in new[] { "name", "digest", "context_length", "size_vram" })
-                    if (model.TryGetValue(key, out var value)) result[key] = value;
+                if (!candidates.TryGetValue(name, out var model)) return result;
+                result["name"] = name;
+                result["digest"] = model["digest"];
+                var alreadyLoaded = loaded.TryGetValue(name, out var active) && Equals(active["digest"], model["digest"]);
+                if (alreadyLoaded) AddRunningMetrics(result, active);
                 result["status"] = "inference_failed";
                 var payload = new { model = name, prompt = "Reply with the JSON object {\"status\":\"ready\"}.", stream = true,
                     options = new { temperature = 0, num_predict = 32 }, format = "json" };
@@ -211,6 +271,9 @@ internal static class PluginCatalog
                         }
                     }
                 }
+                if (selected != null && (string)result["status"] == "ok" && !alreadyLoaded &&
+                    ReadLocalModels("/api/ps", port).TryGetValue(name, out var after) &&
+                    Equals(after["digest"], model["digest"])) AddRunningMetrics(result, after);
             }
             catch (WebException error) { error.Response?.Dispose(); }
             catch (IOException) { }
@@ -218,6 +281,12 @@ internal static class PluginCatalog
             catch (InvalidOperationException) { }
             return result;
         });
+    }
+
+    private static void AddRunningMetrics(Dictionary<string, object> result, Dictionary<string, object> model)
+    {
+        foreach (var key in new[] { "context_length", "size_vram" })
+            if (model.TryGetValue(key, out var metric)) result[key] = metric;
     }
 
     internal static Process StartWindowsOllama(string executable)
