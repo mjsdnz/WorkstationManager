@@ -18,7 +18,13 @@
     <Reference Include="System.Web.Extensions" />
     <Compile Include="Wsl.cs" />
     <Compile Include="Manager.cs" />
+    <Compile Include="Dashboard.cs" />
+    <Compile Include="ProjectWorkflow.cs" />
+    <Compile Include="PackagePlan.cs" />
+    <Compile Include="Plugins.cs" />
+    <Compile Include="OllamaModelsDialog.cs" />
     <None Include="App.config" />
+    <EmbeddedResource Include="local_ai_check.py"><LogicalName>local_ai_check.py</LogicalName></EmbeddedResource>
     <Content Include="register_codex.py"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory></Content>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />

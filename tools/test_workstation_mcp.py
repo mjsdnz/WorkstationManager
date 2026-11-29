@@ -62,6 +62,17 @@ class WorkstationMcpTest(unittest.TestCase):
         self.assertEqual(json.loads(test["result"]["content"][0]["text"]), failure)
         self.assertNotIn("local diagnostic", json.dumps(test))
 
+    def test_opt_in_verify_exposes_safe_stage_diagnostics(self):
+        _, catalog, verify = self.exchange([
+            request(2, "tools/list"),
+            request(3, "tools/call", name="verify", arguments={"profile": "example"}),
+        ], "--enable-verify")
+        self.assertEqual(catalog["result"]["tools"][-1]["name"], "verify")
+        result = verify["result"]["structuredContent"]
+        self.assertEqual([stage["operation"] for stage in result["stages"]], ["probe", "build", "test"])
+        self.assertEqual(result["diagnostics"], [dict(code="command_nonzero", action="review_step_log", operation="test", step=1)])
+        self.assertNotIn("local diagnostic", json.dumps(verify))
+
     def test_probe_only_rejects_other_profiles_operations_and_arguments(self):
         initialized, catalog, valid, *rejected = self.exchange([
             request(2, "tools/list"),
@@ -69,12 +80,13 @@ class WorkstationMcpTest(unittest.TestCase):
             request(4, "tools/call", name="probe", arguments={"profile": "hidden"}),
             request(5, "tools/call", name="build", arguments={"profile": "example"}),
             request(6, "tools/call", name="probe", arguments={"profile": "example", "cwd": ".."}),
-        ], "--probe-only", version="2025-03-26")
+            request(7, "tools/call", name="verify", arguments={"profile": "example"}),
+        ], "--probe-only", "--enable-verify", version="2025-03-26")
         self.assertEqual(initialized["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual([tool["name"] for tool in catalog["result"]["tools"]], ["probe"])
         self.assertEqual(json.loads(valid["result"]["content"][0]["text"])["status"], "ok")
         self.assertNotIn("structuredContent", valid["result"])
-        self.assertEqual([reply["error"]["code"] for reply in rejected], [-32602, -32602, -32602])
+        self.assertEqual([reply["error"]["code"] for reply in rejected], [-32602, -32602, -32602, -32602])
         self.assertFalse((self.workspace / "build").exists())
 
 

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 internal sealed class RunResult
@@ -57,23 +58,48 @@ internal static class Wsl
         return Encoding.UTF8.GetString(bytes).Trim('\uFEFF', '\0');
     }
 
-    internal static async Task<RunResult> Run(params string[] args)
+    internal static Task<RunResult> Run(params string[] args)
+    {
+        return RunWithTimeout(45, args);
+    }
+
+    private static async Task<RunResult> RunWithTimeout(int seconds, string[] args, CancellationToken stop = default(CancellationToken))
     {
         var start = StartInfo(Exe, args);
         start.CreateNoWindow = true;
         start.RedirectStandardOutput = true;
         start.RedirectStandardError = true;
+        start.RedirectStandardInput = stop.CanBeCanceled;
         using (var process = Process.Start(start))
         using (var output = new MemoryStream())
         using (var error = new MemoryStream())
+        using (stop.Register(() =>
         {
+            try
+            {
+                process.StandardInput.WriteLine("cancel");
+                process.StandardInput.Flush();
+            }
+            catch (IOException) { }
+            catch (InvalidOperationException) { }
+            try { process.StandardInput.Close(); }
+            catch (IOException) { }
+            catch (InvalidOperationException) { }
+        }))
+        using (var watchdog = new CancellationTokenSource())
+        {
+            var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            process.Exited += (_, __) => exited.TrySetResult(true);
+            process.EnableRaisingEvents = true;
             var readOutput = process.StandardOutput.BaseStream.CopyToAsync(output);
             var readError = process.StandardError.BaseStream.CopyToAsync(error);
-            if (!await Task.Run(() => process.WaitForExit(45000)))
+            var limit = Task.Delay(TimeSpan.FromSeconds(seconds), watchdog.Token);
+            if (await Task.WhenAny(exited.Task, limit) == limit && !process.HasExited)
             {
                 try { process.Kill(); } catch (InvalidOperationException) { }
-                throw new TimeoutException("WSL 在 45 秒内没有完成。请检查发行版的初次启动状态。");
+                throw new TimeoutException("WSL 在 " + seconds + " 秒内没有完成。");
             }
+            watchdog.Cancel();
             await Task.WhenAll(readOutput, readError);
             return new RunResult { ExitCode = process.ExitCode, Output = Decode(output.ToArray()), Error = Decode(error.ToArray()) };
         }
@@ -81,7 +107,17 @@ internal static class Wsl
 
     internal static Task<RunResult> InDistro(string distro, params string[] args)
     {
-        return Run(new[] { "-d", distro, "--cd", "/", "--exec" }.Concat(args).ToArray());
+        return InDistroWithTimeout(distro, 45, args);
+    }
+
+    internal static Task<RunResult> InDistroWithTimeout(string distro, int seconds, params string[] args)
+    {
+        return RunWithTimeout(seconds, new[] { "-d", distro, "--cd", "/", "--exec" }.Concat(args).ToArray());
+    }
+
+    internal static Task<RunResult> InDistroWithCancellation(string distro, int seconds, CancellationToken stop, string[] args)
+    {
+        return RunWithTimeout(seconds, new[] { "-d", distro, "--cd", "/", "--exec" }.Concat(args).ToArray(), stop);
     }
 
     internal static Distro[] ParseList(string listing)

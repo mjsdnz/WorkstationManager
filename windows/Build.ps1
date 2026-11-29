@@ -15,5 +15,6 @@ $bundle = Join-Path $dist 'WorkstationManager-Windows.zip'
 $assets = @('WorkstationManager.exe', 'WorkstationManager.exe.config', 'register_codex.py') |
     ForEach-Object { Join-Path $binary $_ }
 $assets += Join-Path $PSScriptRoot 'README.md'
+$assets += Join-Path $root 'COMMANDS.md'
 Compress-Archive -LiteralPath $assets -DestinationPath $bundle -Update
 Write-Output $bundle
