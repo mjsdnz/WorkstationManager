@@ -12,6 +12,34 @@ internal sealed class ProjectStep
     public string stderr { get; set; }
 }
 
+internal sealed class VulkanDevice
+{
+    public VulkanDevice() { }
+    public string name { get; set; }
+    public string driver { get; set; }
+    public string api_version { get; set; }
+}
+
+internal sealed class VulkanProbe
+{
+    public VulkanProbe() { }
+    public string status { get; set; }
+    public VulkanDevice[] devices { get; set; }
+
+    internal string Evidence => devices?.Length > 0 ? string.Join("；", devices.Select(device =>
+        "Vulkan " + device.api_version + (string.IsNullOrEmpty(device.driver) ? "" : " · " + device.driver) + " · " + device.name)) : status;
+}
+
+internal sealed class GraphicsProbe
+{
+    public GraphicsProbe() { }
+    public Dictionary<string, string> filesystem { get; set; }
+    public Dictionary<string, bool> tools { get; set; }
+    public Dictionary<string, object> wslg { get; set; }
+    public VulkanProbe linux_vulkan { get; set; }
+    public VulkanProbe windows_vulkan { get; set; }
+}
+
 internal sealed class ProjectResult
 {
     public ProjectResult() { }
@@ -24,6 +52,7 @@ internal sealed class ProjectResult
     public string message { get; set; }
     public Dictionary<string, bool> tools { get; set; }
     public ProjectStep[] steps { get; set; }
+    public GraphicsProbe graphics { get; set; }
     internal bool Passed => status == "ok" && (operation == "probe" || exit_code == 0);
 }
 
@@ -64,7 +93,7 @@ internal sealed class ProjectReport
         return Workstation.Json.Serialize(new
         {
             version = 1, project, distro, profile, ready = Ready,
-            probe = Summary(Probe), build = Summary(Build), test = Summary(Test),
+            probe = Summary(Probe), build = Summary(Build), test = Summary(Test), graphics = Probe?.graphics,
             codex = Codex, local_ai = LocalAi, local_ai_details = localAiDetails,
             package_plan = new { exit_code = PackageExitCode, started = AppliedPackages, pending = PendingPackages, steps = PackageSteps }
         });

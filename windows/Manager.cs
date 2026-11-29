@@ -593,9 +593,21 @@ internal sealed class Manager : Form
                 codex == "disabled" ? "可在插件管理中启用" : codex;
             readiness.Items.Add(new ListViewItem(new[] { "Codex 接入", state, evidence ?? "等待项目检查" }));
             readiness.Items.Add(new ListViewItem(new[] { "本地 AI", report.LocalAi ?? "未验证", report.LocalAiEvidence ?? "等待推理检查" }));
+            var graphics = report.Probe?.graphics;
+            if (graphics != null)
+            {
+                AddVulkanRow("WSL Vulkan", graphics.linux_vulkan);
+                AddVulkanRow("宿主 Vulkan", graphics.windows_vulkan);
+            }
         }
         finally { readiness.EndUpdate(); }
         if (readiness.ClientSize.Width > 220) readiness.Columns[2].Width = readiness.ClientSize.Width - 220;
+    }
+
+    private void AddVulkanRow(string name, VulkanProbe result)
+    {
+        var state = result?.status == "ok" ? "已枚举" : result?.status == "no_devices" ? "无设备" : "未验证";
+        readiness.Items.Add(new ListViewItem(new[] { name, state, result?.Evidence ?? "没有检查结果" }));
     }
 
     private void AddResultRow(string name, ProjectResult result)
@@ -775,12 +787,28 @@ internal sealed class Manager : Form
         Log(operation + " · " + result.status + (result.exit_code.HasValue ? " · 退出码 " + result.exit_code.Value : ""));
         if (!string.IsNullOrWhiteSpace(result.message)) Log(result.message);
         if (!string.IsNullOrWhiteSpace(result.build_dir)) Log("构建目录 · " + result.build_dir);
+        if (result.graphics != null) LogGraphics(result.graphics);
         foreach (var step in result.steps ?? new ProjectStep[0])
         {
             if (!string.IsNullOrWhiteSpace(step.stdout)) Log(step.stdout);
             if (!string.IsNullOrWhiteSpace(step.stderr)) Log(step.stderr);
         }
         RenderReport();
+    }
+
+    private void LogGraphics(GraphicsProbe graphics)
+    {
+        if (graphics.filesystem != null && graphics.filesystem.TryGetValue("type", out var mount) && mount != null)
+        {
+            Log("工作区文件系统 · " + mount);
+            if (graphics.filesystem.TryGetValue("kind", out var kind) && kind == "windows_mount")
+                Log("当前使用 Windows 挂载盘。大型 WSL 构建可考虑放在 Linux 文件系统。");
+        }
+        if (graphics.wslg != null && graphics.wslg.TryGetValue("status", out var wslg)) Log("WSLg 套接字检查 · " + wslg);
+        if (graphics.tools != null)
+            Log("可选图形工具 · " + string.Join("；", graphics.tools.Select(tool => tool.Key + (tool.Value ? " 可用" : " 未在 PATH 发现"))));
+        if (graphics.linux_vulkan != null) Log("WSL Vulkan 设备 · " + graphics.linux_vulkan.Evidence);
+        if (graphics.windows_vulkan != null) Log("Windows Vulkan 设备 · " + graphics.windows_vulkan.Evidence);
     }
 
     private Distro Current()
@@ -1014,7 +1042,7 @@ internal sealed class Manager : Form
     private async Task<string> CheckCodex(string distro, string path, string linuxPath, bool register)
     {
         if (!pluginPreferences.Enabled("codex")) return "disabled";
-        var available = await Workstation.AvailableProfiles(distro, path, linuxPath, Log);
+        var available = await Workstation.AvailableProfiles(distro, path, linuxPath, register ? (Action<string>)Log : _ => { });
         if (available.Length == 0) return "no_profiles";
         var helper = await Wsl.LinuxPath(distro, Path.Combine(AppDirectory, "register_codex.py"));
         var home = Environment.GetEnvironmentVariable("CODEX_HOME");

@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+from graphics_probe import inspect as inspect_graphics
+
 
 OPERATIONS = ("probe", "build", "test")
 OUTPUT_LIMIT = 8192
@@ -38,6 +40,8 @@ def load_profile(workspace, name):
         raise ValueError("Profile must declare a nonempty list of tools")
     if "required_paths" in profile and not string_list(profile["required_paths"]):
         raise ValueError("required_paths must contain nonempty relative paths")
+    if "graphics" in profile and type(profile["graphics"]) is not bool:
+        raise ValueError("graphics must be a boolean")
     for operation in ("build", "test"):
         commands = profile.get(operation)
         if not isinstance(commands, list) or not commands or not all(string_list(argv) for argv in commands):
@@ -106,6 +110,8 @@ def perform(workspace, operation, profile_name, timeout):
     # Resolve executable paths once. The project file supplies the argument arrays.
     resolved_tools = {name: shutil.which(name) for name in profile["tools"]}
     result["tools"] = {name: path is not None for name, path in resolved_tools.items()}
+    if operation == "probe" and profile.get("graphics", False):
+        result["graphics"] = inspect_graphics(workspace, system, timeout)
     missing = [name for name, path in resolved_tools.items() if path is None]
     if missing or missing_paths:
         problems = []

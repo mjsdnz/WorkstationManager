@@ -28,6 +28,21 @@
 
 当前便携版已接入项目就绪报告、适配计划预览和复检、本地 AI 检查、JSON 报告导出及可选插件目录。插件目录统一显示 Windows Ollama、WSL Ollama、Codex MCP 和 VS Code 的状态及用户偏好。Ollama 模型面板区分已安装与已加载版本，并允许按所选本地服务验证特定模型。自动化测试覆盖包管理回执和 Ollama 模型筛选、加载及流式验收。现场仍需在第二个真实发行版验证项目复检与包管理流程，并在有本地模型的环境完成一次真实推理验收。发行版备份恢复、团队模板及云端后端列入后续工作。本机安装器、升级和卸载程序留到核心流程稳定后再设计，开发期使用便携构建。
 
+## 可选工作负载：WSL 图形开发与 Windows 原生验收
+
+该工作负载面向需要在 WSL 构建、在 Windows 原生显卡驱动上验收的 C/C++ 图形项目。通用环境管理保留 GNU Make 和现有 CMake 预设。启用图形工作负载时，GUI、CLI 与 Codex 仍共用现有 `probe`、`build`、`test` 结果契约。各业务仓库选择 C++ 标准、窗口库、Vulkan 加载器、图形功能和依赖管理方式。
+
+| 顺序 | 纳入 WorkstationManager 的能力 | 验收条件 |
+| --- | --- | --- |
+| G1 | **环境检查与 Linux 验收。** 增加可选的源码挂载类型、着色器工具、WSLg 和宿主 Vulkan 设备检查。项目通过 `workstation.json` 引用自己的 Make 或 CMake 预设，也可选择 ASan/UBSan 或 TSan 专用预设。 | 在 Linux 文件系统的测试工作区完成一次构建和 CPU 测试。分别报告 WSLg 冒烟结果与 Windows 原生设备能力。挂载盘性能提示基于实际挂载类型，允许项目继续使用挂载盘。 [微软 WSL 文件系统](https://learn.microsoft.com/en-us/windows/wsl/filesystems) · [CMake Presets](https://cmake.org/cmake/help/latest/manual/cmake-presets.7.html) · [Khronos 功能查询](https://docs.vulkan.org/guide/latest/querying_extensions_features.html) |
+| G2 | **项目声明的着色器任务。** 起步复用项目自己的 Slang 或 GLSL 构建目标，记录编译器版本、目标 Vulkan 环境和验证结果。增量缓存及监听留到任务稳定后。 | 生成并验证一份最小 SPIR-V。需要跨系统复用时，在两个声明兼容的 Vulkan 环境验证同一二进制及所需特性。 [Slang 编译文档](https://shader-slang.org/slang/user-guide/compiling) |
+| G3 | **WSL 构建 Windows 目标与宿主运行。** 优先试验 `clang-cl`、`lld-link` 和用户已具备的 CRT/SDK。`xwin` 作为可选获取方式。通过独立预设隔离 Linux 与 Windows 构建，并记录编译器、SDK 版本和目标架构。 | 先在 WSL 生成最小 Windows 程序与对应调试符号。将声明的产物暂存到 Windows 本地目录，检查返回码和控制台输出，再验收原生 Vulkan 窗口。SDK 缓存留在用户环境，获取与分发按适用条款处理。 [xwin 官方项目](https://github.com/Jake-Shadle/xwin) · [微软 WSL 互操作](https://learn.microsoft.com/en-us/windows/wsl/filesystems#interoperability-between-windows-and-linux-commands) |
+| G4 | **增量暂存与图形调试。** 按产物清单增量同步 `.exe`、`.pdb`、`.dll`、`.spv` 和所需资产，再接入项目选用的抓帧及性能工具。 | 验证重复运行可跳过未变化文件，失败不覆盖上次可用产物。抓帧以生成文件并能打开为准。远程剖析在实际网络模式下检查连通性。 [微软 WSL 网络](https://learn.microsoft.com/en-us/windows/wsl/networking) |
+
+宿主运行由独立、明确触发的动作承载。暂存目录按项目和目标隔离，复制范围限于声明过的产物，检查路径及符号链接边界。启动使用参数数组、明确的工作目录和环境变量允许列表，保留已有 `WSLENV` 设置。MCP 初版继续仅开放既有项目预设。宿主运行接口在有受限预设和实际验收后再评估。
+
+已加入 G1 图形预设和诊断。设备枚举、WSLg 套接字检查和实际渲染分别记录。G2 着色器产物和 G3 交叉工具链仍需各自验收。Dozen 的功能、Vulkan 扩展、SDK/ABI 兼容性和性能均以目标环境实测为准。
+
 ## 扩展方式
 
 - 继续沿用 ProjectFoundation 的端口和组装思路。项目操作保持现有 `probe`、`build`、`test` v1 语义。环境检查、适配计划和执行回执可独立扩展，避免迫使旧调用方改变参数。

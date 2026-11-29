@@ -29,6 +29,8 @@ powershell -NoProfile -File .\windows\Build.ps1
 
 预设可声明 `required_paths`，例如子模块内的构建入口。探测会报告缺少的工作区文件。WSL 构建输出按发行版和预设分开，旧版共用目录中的产物需要在新版重新构建一次。
 
+图形项目可为预设设置 `"graphics": true`，让 `probe` 附带挂载类型、可选工具、WSLg 套接字和 Linux／Windows Vulkan 设备枚举结果。可以用 `graphics-linux` 预设试跑。可选工具缺失不影响 CPU 构建和测试，设备枚举结果与渲染测试分开记录。
+
 ```sh
 python3 tools/workstation.py probe --profile make-gcc
 python3 tools/workstation.py build --profile make-gcc
@@ -45,6 +47,8 @@ args = ["-B", "<项目目录>/tools/workstation_mcp.py", "--workspace", "<项目
 tool_timeout_sec = 330
 default_tools_approval_mode = "writes"
 ```
+
+需要在 MCP 中运行图形探测时，向服务器启动参数添加 `--profile graphics-linux`。
 
 ## 开发方向
 

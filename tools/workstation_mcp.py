@@ -43,9 +43,12 @@ def tool_catalog(profiles, operations):
 def summarize(result):
     # The CLI retains diagnostics locally. MCP returns only structured status.
     names = {key: value for key, value in result["tools"].items() if re.fullmatch(r"[\w.+-]+", key)}
-    return {
+    summary = {
         key: result[key] for key in ("version", "operation", "profile", "system", "status", "exit_code", "build_dir")
     } | {"tools": names, "steps": [{"exit_code": step["exit_code"]} for step in result["steps"]]}
+    if "graphics" in result:
+        summary["graphics"] = result["graphics"]
+    return summary
 
 
 class WorkstationServer:

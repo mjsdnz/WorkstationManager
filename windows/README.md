@@ -20,6 +20,8 @@ Windows 桌面应用，用于管理 WSL、接入项目工具链和准备本地 A
 
 用户可在任意发行版使用自己的工作区。项目需要提供 `workstation.json`、`tools/workstation.py` 和 `tools/workstation_mcp.py`。若从 WSL 文件系统选择工作区，目录的发行版须与左侧所选相同。
 
+选择 `graphics-linux` 后运行「检查项目」，可在就绪报告中分别查看 WSL 与 Windows Vulkan 设备。操作结果还会列出工作区挂载类型、WSLg 套接字和可选图形工具。Windows 枚举通过 WSL 互操作调用可用的 `vulkaninfo.exe`，缺失或不可访问时显示未验证。
+
 ## 从源码构建
 
 在仓库根目录运行 `powershell -NoProfile -File .\windows\Build.ps1`。构建产物在 `build/windows-manager`，压缩包在 `dist/WorkstationManager-Windows.zip`。项目没有外部 NuGet 依赖。
