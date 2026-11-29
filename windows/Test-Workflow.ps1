@@ -59,6 +59,34 @@ public sealed class PackagePlanTestRunner
         return Task.FromResult(23);
     }
 }
+
+public sealed class PackageWorkflowTestRunner<T>
+{
+    public readonly Queue<T> Observations = new Queue<T>();
+    public readonly List<string> Calls = new List<string>();
+    public T Reviewed;
+    public T Executed;
+    public bool Accepted;
+    public int ExitCode;
+    public int Inspections;
+    public int Confirmations;
+
+    public Task<T> Inspect()
+    {
+        Inspections++;
+        if (Observations.Count == 0) throw new System.InvalidOperationException("fixture recheck failed");
+        return Task.FromResult(Observations.Dequeue());
+    }
+
+    public bool Confirm(T plan) { Confirmations++; Reviewed = plan; return Accepted; }
+
+    public Task<int> Run(T plan, string[] arguments)
+    {
+        Executed = plan;
+        Calls.Add(string.Join(" ", arguments));
+        return Task.FromResult(ExitCode);
+    }
+}
 '@
 $runner = New-Object PackagePlanTestRunner
 $execute = $type.GetMethod('Execute', $instance)
@@ -69,6 +97,56 @@ if ($runner.Calls.Count -ne 1 -or $results[0].status -ne 'command_failed' -or $r
     throw 'Plan failure did not stop subsequent steps.'
 }
 'Package plans and step failure receipts passed. No package commands were executed.'
+
+$workflow = $assembly.GetType('PackageWorkflow', $true).GetMethod('Apply', $static)
+$parameters = $workflow.GetParameters()
+$fixture = $runner.GetType().Assembly.GetType('PackageWorkflowTestRunner`1', $true).MakeGenericType([type[]]@($type))
+$pending = $type.GetMethod('ForWsl', $static).Invoke($null, [object[]]@('DebianTest', 'debian', $shaderTools.PSObject.BaseObject))
+$readyTools = [Collections.Generic.Dictionary[string,bool]]::new()
+foreach ($tool in $shaderTools.Keys) { $readyTools.Add($tool, $true) }
+$ready = $type.GetMethod('ForWsl', $static).Invoke($null, [object[]]@('DebianTest', 'debian', $readyTools.PSObject.BaseObject))
+$other = $type.GetMethod('ForWsl', $static).Invoke($null, [object[]]@('OtherDebian', 'debian', $shaderTools.PSObject.BaseObject))
+$manual = $type.GetMethod('ForWsl', $static).Invoke($null, [object[]]@('UnknownTest', 'unknown', $shaderTools.PSObject.BaseObject))
+$windowsPlan = $type.GetMethod('ForWindows', $static).Invoke($null, [object[]]@('WindowsTest', 'Ollama.Ollama', $false, 'winget.exe'))
+if ($null -ne $type.GetProperty('Command', $instance).GetValue($manual) -or -not $type.GetProperty('HasMissing', $instance).GetValue($manual)) {
+    throw 'Manual dependencies should be visible without executable commands.'
+}
+if ($type.GetProperty('Command', $instance).GetValue($windowsPlan) -ne 'winget install --id Ollama.Ollama --exact --source winget') {
+    throw 'WinGet must use an exact package from the trusted catalog.'
+}
+function Check-Workflow([bool]$accepted, [int]$code, [object[]]$observations, [string]$status, [int]$calls, [int]$inspections, [bool]$recheckError = $false) {
+    $runner = [Activator]::CreateInstance($fixture)
+    $runner.Accepted = $accepted
+    $runner.ExitCode = $code
+    foreach ($observation in $observations) { $runner.Observations.Enqueue($observation) }
+    $callbacks = for ($i = 1; $i -le 3; $i++) {
+        [Delegate]::CreateDelegate($parameters[$i].ParameterType, $runner, @('Inspect','Confirm','Run')[$i-1])
+    }
+    $task = $workflow.Invoke($null, [object[]](@($pending) + $callbacks))
+    $result = $task.GetAwaiter().GetResult()
+    $get = $result.GetType()
+    if ($get.GetProperty('Status', $instance).GetValue($result) -ne $status -or $runner.Calls.Count -ne $calls -or $runner.Inspections -ne $inspections) {
+        throw "Incorrect package workflow: $status"
+    }
+    if ($runner.Confirmations -ne [int]($status -ne 'changed')) { throw 'Unexpected confirmation count.' }
+    if ($calls -gt 0) {
+        if (-not [object]::ReferenceEquals($runner.Reviewed, $runner.Executed)) { throw 'Executed plan differed from the one reviewed.' }
+        $receipts = $get.GetProperty('Steps', $instance).GetValue($result)
+        if ($receipts.Count -ne 2 -or $receipts[0].exit_code -ne $code -or $receipts[1].status -ne $(if ($code -eq 0) { 'ok' } else { 'skipped' })) {
+            throw 'Incorrect step receipts.'
+        }
+        if (($null -ne $get.GetProperty('RecheckError', $instance).GetValue($result)) -ne $recheckError) { throw 'Incorrect recheck error.' }
+        if (-not $recheckError -and -not [object]::ReferenceEquals($get.GetProperty('After', $instance).GetValue($result), $observations[1])) {
+            throw 'Recheck result was lost.'
+        }
+    }
+}
+Check-Workflow $true 0 @($other) 'changed' 0 1
+Check-Workflow $false 0 @($pending) 'cancelled' 0 1
+Check-Workflow $true 0 @($pending, $ready) 'executed' 2 2
+Check-Workflow $true 23 @($pending, $pending) 'executed' 1 2
+Check-Workflow $true 23 @($pending) 'executed' 1 2 $true
+'Plan changes, cancellation, successful execution, partial failure and failed recheck passed with a simulated runner.'
 
 $pluginType = $assembly.GetType('PluginCatalog', $true)
 $catalog = $pluginType.GetMethod('Create', $static).Invoke($null, @())

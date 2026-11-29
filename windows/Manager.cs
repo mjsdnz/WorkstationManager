@@ -19,18 +19,6 @@ internal static class Workstation
         "if test -e /dev/dxg; then echo 'GPU device: available'; else echo 'GPU device: absent'; fi; " +
         "if test -d /mnt/wslg; then echo 'WSLg: available'; else echo 'WSLg: absent'; fi";
 
-    internal static string ToolInstallCommand(string id)
-    {
-        switch (id)
-        {
-            case "arch": return "sudo pacman -Syu --needed python git gcc make";
-            case "ubuntu":
-            case "debian": return "sudo apt-get update && sudo apt-get install python3 git g++ make";
-            case "fedora": return "sudo dnf install python3 git gcc-c++ make";
-            default: return null;
-        }
-    }
-
     internal static bool IsProject(string path)
     {
         return File.Exists(Path.Combine(path, "workstation.json")) &&
@@ -61,10 +49,11 @@ internal sealed partial class Manager : Form
         public string DistroId;
         public bool PythonReady;
         public bool OllamaReady;
-        public bool BasicToolsReady;
+        public PackagePlan BasicTools;
         public string Summary;
     }
 
+    private static readonly string[] BasicTools = { "python3", "git", "make", "g++" };
     private static readonly string AppDirectory = Path.GetDirectoryName(typeof(Manager).Assembly.Location);
     private readonly ListView distros = new ListView();
     private readonly TextBox workspace = new TextBox();
@@ -213,7 +202,7 @@ internal sealed partial class Manager : Form
         var service = id == "ollama-windows" || id == "ollama-wsl";
         var distro = distros.SelectedItems.Count == 0 ? null : Current();
         var check = distro == null ? null : Verified(distro);
-        var plan = tool && plugin.Checked ? PackagePlan.From(check?.DistroId,
+        var plan = tool && check != null && plugin.Checked ? PackagePlan.ForWsl(distro?.Name, check?.DistroId,
             plugin.Commands.ToDictionary(name => name, name => wslPluginTools[name], StringComparer.Ordinal)) : null;
 
         usePlugin.Text = id == "codex" ? "接入项目…" : id == "vscode" ? "打开项目…" :
@@ -226,15 +215,16 @@ internal sealed partial class Manager : Form
         sourcePlugin.Visible = plugin != null;
         sourcePlugin.Enabled = !busy;
         var matchesBatch = pluginFilter.SelectedIndex == 1 && plan?.Command != null && plan.Command == packagePlan?.Command;
+        installPlugin.Text = "查看安装计划…";
         installPlugin.Visible = enabled && (tool ? plan?.Command != null && !matchesBatch : plugin?.Package != null && plugin.Checked && !plugin.Installed && plugin.ServiceVersion == null);
         installPlugin.Enabled = !busy;
         stopPlugin.Visible = id == "ollama-windows" && IsActive(ownedOllama);
         stopPlugin.Enabled = !busy;
         modelsPlugin.Visible = service && enabled && plugin.ServiceVersion != null;
         modelsPlugin.Enabled = !busy && (id == "ollama-windows" || CanAdapt());
-        applyButton.Visible = pluginFilter.SelectedIndex == 1 && packagePlan?.Command != null;
-        applyButton.Enabled = !busy && CanAdapt() && packagePlan?.Command != null;
-        applyButton.Text = packagePlan?.Install.Length == 1 ? "安装 " + packagePlan.Install[0] + "…" : "安装当前项目缺少的软件包…";
+        applyButton.Visible = pluginFilter.SelectedIndex == 1 && packagePlan?.HasMissing == true;
+        applyButton.Enabled = !busy && CanAdapt() && packagePlan?.HasMissing == true;
+        applyButton.Text = packagePlan?.Install.Length == 1 ? "查看 " + packagePlan.Install[0] + " 安装计划…" : "查看项目安装计划…";
         if (plugin == null) pluginDetails.Text = pluginList.Items.Count > 0 ? "请选择插件查看详情。" :
             pluginFilter.SelectedIndex == 1 && packagePlan?.Manual.Length > 0 ? "需要手动处理：" + string.Join("、", packagePlan.Manual) :
             pluginFilter.SelectedIndex == 1 && packagePlan?.Command != null ? "当前预设可通过下方的软件包计划补齐依赖。" : "此筛选下没有插件。";
@@ -391,45 +381,27 @@ internal sealed partial class Manager : Form
         if (plugin == null) return;
         if (plugin.IsWslTool)
         {
-            await InstallWslPlugin(plugin);
+            var distro = Current();
+            var check = Verified(distro);
+            if (check == null) throw new InvalidOperationException("请先检查所选 WSL。");
+            var affectsProject = CanAdapt() && report.Probe?.tools != null;
+            await ReviewPackages(null, async () =>
+            {
+                await DetectEnvironment(distro);
+                return PackagePlan.ForWsl(distro.Name, Verified(distro).DistroId,
+                    plugin.Commands.ToDictionary(name => name, name => wslPluginTools[name], StringComparer.Ordinal));
+            }, RunWslPackage, affectsProject, affectsProject ? RefreshCurrentProjectPlan : (Func<Task>)null);
             return;
         }
-        if (plugin.Package == null || plugin.Installed || !pluginPreferences.Enabled(plugin.Id)) return;
-        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var winget = PluginCatalog.WindowsExecutable("winget.exe", Path.Combine(local, "Microsoft", "WindowsApps", "winget.exe"));
-        if (winget == null) { Log("WinGet 不可用。可使用「官方来源」。"); return; }
-        if (!Confirm("从 WinGet 安装 " + plugin.Name + "？\n\nwinget install --id " + plugin.Package + " --exact --source winget")) return;
-        var start = Wsl.StartInfo(winget, new[] { "install", "--id", plugin.Package, "--exact", "--source", "winget" });
-        start.UseShellExecute = true;
-        using (var process = Process.Start(start))
-        {
-            await Task.Run(() => process.WaitForExit());
-            Log("WinGet · 退出码 " + process.ExitCode);
-        }
-        await RefreshPlugins();
-    }
 
-    private async Task InstallWslPlugin(PluginEntry plugin)
-    {
-        var distro = Current();
-        var check = Verified(distro);
-        if (check == null) throw new InvalidOperationException("请先检查所选 WSL。");
-        await DetectWslToolPlugins(distro.Name);
-        var plan = PackagePlan.From(check.DistroId,
-            plugin.Commands.ToDictionary(name => name, name => wslPluginTools[name], StringComparer.Ordinal));
-        RenderPlugins();
-        if (plan.Command == null) return;
-        if (!Confirm("在 " + distro.Name + " 中安装 " + plugin.Name + "？\n\n" + plan.Command)) return;
-        var affectsProject = CanAdapt() && report.Probe?.tools != null && plugin.Commands.Any(report.Probe.tools.ContainsKey);
-        await ExecutePackagePlan(distro.Name, plan, affectsProject);
-        await DetectWslToolPlugins(distro.Name);
-        if (affectsProject && profiles.SelectedItem is string profile)
+        if (plugin.Package == null || !pluginPreferences.Enabled(plugin.Id)) return;
+        await ReviewPackages(null, async () =>
         {
-            var linuxPath = await Wsl.LinuxPath(distro.Name, ProjectPath());
-            await RefreshPlan(distro.Name, linuxPath, profile);
-            report.PendingPackages = packagePlan?.Install;
-        }
-        RenderPlugins();
+            await RefreshPlugins();
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var winget = PluginCatalog.WindowsExecutable("winget.exe", Path.Combine(local, "Microsoft", "WindowsApps", "winget.exe"));
+            return PackagePlan.ForWindows("Windows · " + plugin.Name, plugin.Package, plugin.Installed || plugin.ServiceVersion != null, winget);
+        }, (plan, arguments) => RunPackageProcess(plan.Executable, arguments.Skip(1)), false);
     }
 
     private Task OpenPluginSource()
@@ -661,7 +633,7 @@ internal sealed partial class Manager : Form
         await RecordProjectOperation(report, distro, linuxPath, profile, "probe");
         if (report.Probe.tools?.Count > 0)
         {
-            packagePlan = PackagePlan.From(Verified(Current())?.DistroId, report.Probe.tools);
+            packagePlan = PackagePlan.ForWsl(distro, Verified(Current())?.DistroId, report.Probe.tools);
             UpdateWslToolPlugins(report.Probe.graphics?.tools);
             UpdateWslToolPlugins(report.Probe.tools);
         }
@@ -678,34 +650,75 @@ internal sealed partial class Manager : Form
 
     private async Task ApplyPlan()
     {
-        var approved = packagePlan?.Command;
-        var distro = Current().Name;
-        var path = ProjectPath();
-        if (approved == null || !(profiles.SelectedItem is string profile)) return;
-        var linuxPath = await Wsl.LinuxPath(distro, path);
-        await RefreshPlan(distro, linuxPath, profile);
-        if (packagePlan?.Command != approved)
+        var previous = packagePlan;
+        if (previous?.HasMissing != true) return;
+        await ReviewPackages(previous, async () =>
         {
-            Log("环境已变化，已更新缺失依赖。");
-            ShowLog(true);
-            return;
-        }
-        if (!Confirm("在 " + distro + " 中执行以下命令？\n\n" + approved)) return;
-        await ExecutePackagePlan(distro, packagePlan, true);
-        await RefreshPlan(distro, linuxPath, profile);
-        report.PendingPackages = packagePlan?.Install;
+            await DetectEnvironment(Current());
+            await RefreshCurrentProjectPlan();
+            return packagePlan;
+        }, RunWslPackage, true);
     }
 
-    private async Task ExecutePackagePlan(string distro, PackagePlan plan, bool record)
+    private async Task RefreshCurrentProjectPlan()
     {
-        var receipts = await plan.Execute(arguments => RunPackageProcess(distro, arguments));
-        if (record)
+        var distro = Current().Name;
+        var path = ProjectPath();
+        if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
+        var linuxPath = await Wsl.LinuxPath(distro, path);
+        await RefreshPlan(distro, linuxPath, profile);
+        if (report.Probe.status != "ok" && report.Probe.status != "dependency_missing")
+            throw new InvalidOperationException("项目复检未完成，请查看操作日志。");
+    }
+
+    private async Task ReviewPackages(PackagePlan previous, Func<Task<PackagePlan>> inspect,
+        Func<PackagePlan, string[], Task<int>> run, bool affectsProject, Func<Task> refreshProject = null)
+    {
+        var result = await PackageWorkflow.Apply(previous, inspect, ConfirmPackagePlan, run);
+        switch (result.Status)
         {
-            report = new ProjectReport { AppliedPackages = plan.Install, PackageSteps = receipts,
-                PackageExitCode = receipts.LastOrDefault(step => step.status != "skipped")?.exit_code };
+            case "changed":
+                Log("环境有变化，已更新安装计划。请重新查看后确认。");
+                break;
+            case "no_changes":
+                if (result.After?.HasMissing == true) ConfirmPackagePlan(result.After);
+                Log(result.After?.Manual.Length > 0
+                    ? "需手动处理 · " + string.Join("、", result.After.Manual) : "当前没有待安装的软件包。");
+                break;
+            case "cancelled":
+                Log("已取消安装。");
+                return;
+            case "executed":
+                if (affectsProject)
+                {
+                    report.InvalidateBuild();
+                    report.AppliedPackages = result.Packages;
+                    report.PackageSteps = result.Steps;
+                    report.PackageExitCode = result.Steps.LastOrDefault(step => step.status != "skipped")?.exit_code;
+                    report.PendingPackages = null;
+                }
+                foreach (var step in result.Steps)
+                    Log(step.step + " · " + step.status + (step.exit_code.HasValue ? " · 退出码 " + step.exit_code.Value : ""));
+                if (result.RecheckError != null) Log("复检未完成 · " + result.RecheckError);
+                else Log(result.After?.Install.Length > 0
+                    ? "复检后仍缺少 · " + string.Join("、", result.After.Install) : "软件包复检已完成。");
+                var projectRechecked = refreshProject == null && result.RecheckError == null;
+                if (refreshProject != null)
+                {
+                    try { await refreshProject(); projectRechecked = true; }
+                    catch (Exception error) { Log("项目复检未完成 · " + error.Message); }
+                }
+                if (affectsProject)
+                {
+                    if (projectRechecked) report.PendingPackages = packagePlan?.Install;
+                    else
+                    {
+                        packagePlan = null;
+                        report.Record(new ProjectResult { operation = "probe", status = "launch_failed", message = "安装后尚未完成项目复检。" });
+                    }
+                }
+                break;
         }
-        foreach (var step in receipts)
-            Log(step.step + " · " + step.status + (step.exit_code.HasValue ? " · 退出码 " + step.exit_code.Value : ""));
         ShowLog(true);
     }
 
@@ -793,7 +806,7 @@ internal sealed partial class Manager : Form
         browseDependencies.Enabled = project && report.Probe?.tools?.Any(tool => !tool.Value) == true;
         localAiButton.Enabled = !busy && ready;
         exportButton.Enabled = project && (report.Probe != null || report.LocalAi != null || report.Codex != null);
-        toolsButton.Enabled = !busy && check != null && !check.BasicToolsReady && Workstation.ToolInstallCommand(check.DistroId) != null;
+        toolsButton.Enabled = !busy && check?.BasicTools?.HasMissing == true;
         if (selected == null) checkStatus.Text = "选择一个发行版开始，或从上方安装新发行版。";
         else if (check == null) checkStatus.Text = "检查 " + selected.Name + " 的版本、Python 和开发工具。";
         else if (check.Version != 2) checkStatus.Text = selected.Name + " 使用 WSL 1。项目操作需要 WSL 2。";
@@ -821,6 +834,12 @@ internal sealed partial class Manager : Form
             ShowLog(true);
             return;
         }
+        await DetectEnvironment(distro);
+    }
+
+    private async Task<PackagePlan> DetectEnvironment(Distro distro)
+    {
+        checks.Remove(distro.Name);
         Log(distro.Name + "  ·  WSL " + distro.Version);
         var names = plugins.SelectMany(plugin => plugin.Commands).ToArray();
         var inventory = (await Wsl.InDistro(distro.Name,
@@ -830,35 +849,39 @@ internal sealed partial class Manager : Form
         UpdateWslToolPlugins(names.ToDictionary(name => name, name => lines.Contains(name + " available"), StringComparer.Ordinal));
         RenderPlugins();
         var python = await Wsl.InDistro(distro.Name, "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 11))");
-        var basic = new[] { "python3", "git", "make", "g++" }.All(tool => lines.Contains(tool + " available"));
-        checks[distro.Name] = new EnvironmentCheck { Version = distro.Version,
-            DistroId = lines.FirstOrDefault(line => line.StartsWith("distro=", StringComparison.Ordinal))?.Substring(7),
+        var distroId = lines.FirstOrDefault(line => line.StartsWith("distro=", StringComparison.Ordinal))?.Substring(7);
+        var basic = PackagePlan.ForWsl(distro.Name, distroId, BasicTools.ToDictionary(tool => tool,
+            tool => lines.Contains(tool + " available") && (tool != "python3" || python.ExitCode == 0), StringComparer.Ordinal));
+        var complete = basic.Install.Length == 0 && basic.Manual.Length == 0;
+        checks[distro.Name] = new EnvironmentCheck { Version = distro.Version, DistroId = distroId,
             PythonReady = python.ExitCode == 0, OllamaReady = lines.Contains("ollama available"),
-            BasicToolsReady = basic, Summary = "基础工具：" + (basic ? "齐全" : "有缺项") +
+            BasicTools = basic, Summary = "基础工具：" + (complete ? "齐全" : "有缺项") +
+                (basic.Manual.Length > 0 ? "（手动补齐 " + string.Join("、", basic.Manual) + "）" : "") +
                 "　·　WSLg：" + (lines.Contains("WSLg: available") ? "已检测" : "未发现") +
                 "　·　GPU：" + (lines.Contains("GPU device: available") ? "已检测" : "未发现") };
+        return basic;
     }
 
-    private async Task InstallTools()
+    private Task InstallTools()
     {
         var distro = Current();
-        var check = Verified(distro);
-        var command = Workstation.ToolInstallCommand(check?.DistroId);
-        if (command == null) throw new InvalidOperationException("请先检查该发行版。此发行版可使用其原有的包管理工具。");
-        if (!Confirm("在 " + distro.Name + " 中运行以下包管理命令？\n\n" + command + "\n\n命令在终端中运行，可在那里输入 sudo 密码。")) return;
-        checks.Remove(distro.Name);
-        var exit = await RunPackageProcess(distro.Name, new[] { "sh", "-c", command });
-        if (exit != 0) throw new InvalidOperationException("包管理命令退出码 " + exit + "。请查看终端或重新检查环境。");
-        if (distros.SelectedItems.Count > 0 && Current().Name == distro.Name) await CheckEnvironment();
-        else Log("基础工具安装完成。请重新选择并检查 " + distro.Name + "。");
+        var previous = Verified(distro)?.BasicTools;
+        if (previous == null) return Task.CompletedTask;
+        var affectsProject = report.Probe != null;
+        return ReviewPackages(previous, () => DetectEnvironment(distro), RunWslPackage, affectsProject,
+            affectsProject ? RefreshCurrentProjectPlan : (Func<Task>)null);
     }
 
-    private static async Task<int> RunPackageProcess(string distro, string[] arguments)
+    private static Task<int> RunWslPackage(PackagePlan plan, string[] arguments) =>
+        RunPackageProcess(Wsl.Exe, new[] { "-d", plan.Target, "--cd", "~", "--exec" }.Concat(arguments));
+
+    private static async Task<int> RunPackageProcess(string executable, IEnumerable<string> arguments)
     {
-        var start = Wsl.StartInfo(Wsl.Exe, new[] { "-d", distro, "--cd", "~", "--exec" }.Concat(arguments));
+        var start = Wsl.StartInfo(executable, arguments);
         start.UseShellExecute = true;
         using (var process = Process.Start(start))
         {
+            if (process == null) throw new InvalidOperationException("无法启动软件包命令。");
             await Task.Run(() => process.WaitForExit());
             return process.ExitCode;
         }

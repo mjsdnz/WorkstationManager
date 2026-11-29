@@ -189,7 +189,7 @@ internal sealed partial class Manager
         card.Controls.Add(wslSummary, 0, 4);
         var checks = Toolbar();
         checkButton = Add(checks, "检查 WSL 环境", "检查 WSL 环境", CheckEnvironment, true);
-        toolsButton = Add(checks, "补齐基础工具…", "安装基础工具", InstallTools);
+        toolsButton = Add(checks, "基础工具计划…", "查看基础工具计划", InstallTools);
         projectNext = Add(checks, "进入项目工作区", "打开项目工作区", () => { ShowPage(1); return Task.CompletedTask; });
         card.Controls.Add(checks, 0, 5);
         return card;
@@ -256,7 +256,7 @@ internal sealed partial class Manager
         TextRow(pluginDetails, true);
         card.Controls.Add(pluginDetails, 0, 3);
         var commands = Toolbar();
-        installPlugin = Add(commands, "安装插件…", "安装插件", InstallPlugin, true);
+        installPlugin = Add(commands, "查看安装计划…", "查看插件安装计划", InstallPlugin, true);
         usePlugin = Add(commands, "使用", "使用插件", UsePlugin, true);
         stopPlugin = Add(commands, "停止服务…", "停止本次启动的 Ollama", StopPlugin);
         modelsPlugin = Add(commands, "模型…", "查看 Ollama 本地模型", ShowOllamaModels);
@@ -265,11 +265,45 @@ internal sealed partial class Manager
         card.Controls.Add(commands, 0, 4);
 
         var dependencies = Toolbar();
-        applyButton = Add(dependencies, "安装当前项目缺少的软件包…", "确认并安装项目缺失软件包", ApplyPlan, true);
+        applyButton = Add(dependencies, "查看项目安装计划…", "查看项目安装计划", ApplyPlan, true);
         Add(dependencies, "返回项目", "打开项目工作区", () => { ShowPage(1); return Task.CompletedTask; });
         card.Controls.Add(dependencies, 0, 5);
         return card;
     }
+
+    private bool ConfirmPackagePlan(PackagePlan plan)
+    {
+        using (var dialog = new Form { Text = "审阅安装计划", Font = Font, StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size(660, 388), MinimumSize = new Size(510, 320), ShowInTaskbar = false, MinimizeBox = false })
+        {
+            var card = Card(39, -1, 44);
+            card.Controls.Add(Heading("目标环境　" + plan.Target), 0, 0);
+            var details = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
+                WordWrap = false, BackColor = Color.White, AccessibleName = "安装计划详情" };
+            var lines = new[] { "来源：" + plan.Source, "影响：" + plan.Impact, "",
+                "已满足：" + PlanItems(plan.Present), "待安装：" + PlanItems(plan.Install),
+                "需手动处理：" + PlanItems(plan.Manual), "", "将运行：", plan.Command ?? "无" };
+            details.Text = string.Join(Environment.NewLine, lines);
+            card.Controls.Add(details, 0, 1);
+            var buttons = Toolbar();
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            var cancel = new Button { Text = plan.Command == null ? "关闭" : "取消", DialogResult = DialogResult.Cancel };
+            var confirm = new Button { Text = "确认并安装", DialogResult = DialogResult.OK };
+            StyleButton(cancel, false);
+            StyleButton(confirm, true);
+            buttons.Controls.Add(cancel);
+            if (plan.Command != null) buttons.Controls.Add(confirm);
+            else confirm.Dispose();
+            card.Controls.Add(buttons, 0, 2);
+            dialog.Controls.Add(card);
+            dialog.AcceptButton = cancel;
+            dialog.CancelButton = cancel;
+            dialog.ActiveControl = cancel;
+            return dialog.ShowDialog(this) == DialogResult.OK;
+        }
+    }
+
+    private static string PlanItems(string[] items) => items.Length == 0 ? "无" : string.Join("、", items);
 
     private static void StyleButton(Button button, bool primary)
     {

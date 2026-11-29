@@ -71,6 +71,8 @@ internal sealed class ProjectReport
     internal PackageStepReceipt[] PackageSteps { get; set; }
     internal bool Ready => Probe?.Passed == true && Build?.Passed == true && Test?.Passed == true;
 
+    internal void InvalidateBuild() { Build = Test = null; }
+
     internal void Record(ProjectResult result)
     {
         switch (result.operation)
