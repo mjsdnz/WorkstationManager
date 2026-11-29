@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,23 @@ class WorkstationContractTest(unittest.TestCase):
         result = perform(self.workspace, "build", "example", 10)
         self.assertEqual((result["status"], result["exit_code"]), ("command_failed", 7))
         self.assertEqual([step["exit_code"] for step in result["steps"]], [7])
+        self.assertEqual(result["diagnostics"], [dict(code="command_nonzero", action="review_step_log", operation="build", step=1)])
+
+    def test_cli_lists_profiles_and_returns_structured_argument_errors(self):
+        self.write_profile([[sys.executable, "--version"]])
+        cli = [sys.executable, "-B", str(Path(__file__).with_name("workstation.py")), "--workspace", str(self.workspace)]
+        listed = subprocess.run(cli + ["profiles"], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(listed.stdout)["profiles"], ["example"])
+        invalid = subprocess.run(cli + ["build"], capture_output=True, text=True)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(json.loads(invalid.stdout)["diagnostics"][0]["code"], "invalid_arguments")
+
+    def test_verify_stops_before_test_after_failed_build(self):
+        self.write_profile([[sys.executable, "-c", "raise SystemExit(17)"]])
+        result = perform(self.workspace, "verify", "example", 10)
+        self.assertEqual((result["status"], result["exit_code"], result["skipped"]), ("command_failed", 17, ["test"]))
+        self.assertEqual([step["operation"] for step in result["stages"]], ["probe", "build"])
+        self.assertEqual(result["diagnostics"][0]["operation"], "build")
 
     def test_unknown_profile_and_missing_tool(self):
         missing_tool = "workstation-tool-intentionally-absent"
@@ -69,6 +87,7 @@ class WorkstationContractTest(unittest.TestCase):
             result = perform(self.workspace, operation, "example", 10)
             self.assertEqual((result["status"], result["steps"]), ("dependency_missing", []))
             self.assertIn("external/dependency.hpp", result["message"])
+            self.assertEqual(result["diagnostics"], [dict(code="required_files_missing", action="restore_project_files", operation=operation, count=1)])
         (self.workspace / "external").mkdir()
         (self.workspace / "external/dependency.hpp").touch()
         self.assertEqual(perform(self.workspace, "probe", "example", 10)["status"], "ok")

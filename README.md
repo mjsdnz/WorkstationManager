@@ -25,6 +25,8 @@ powershell -NoProfile -File .\windows\Build.ps1
 
 ## 命令行与 MCP
 
+完整用法、退出码与故障处理见 [指令与报错契约](COMMANDS.md)。CLI 支持 `profiles` 和 `verify`，后者依次检查、构建和测试。
+
 `tools/workstation.py` 需要 Python 3.9 或更新版本，使用项目根目录 `workstation.json` 声明的预设。构建和测试使用同一个预设。WSL 可使用 `make-gcc`、`make-clang` 或 `cmake`，Windows 可在初始化工具链后使用 `cmake`。
 
 预设可声明 `required_paths`，例如子模块内的构建入口。探测会报告缺少的工作区文件。WSL 构建输出按发行版和预设分开，旧版共用目录中的产物需要在新版重新构建一次。

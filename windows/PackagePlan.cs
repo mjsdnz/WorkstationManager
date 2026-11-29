@@ -21,6 +21,7 @@ internal sealed class PackageStepReceipt
     public string step { get; set; }
     public string status { get; set; }
     public int? exit_code { get; set; }
+    public string code { get; set; }
 }
 
 internal sealed class PackagePlan
@@ -124,7 +125,7 @@ internal sealed class PackagePlan
         bool proceed = true;
         foreach (var step in Steps)
         {
-            var receipt = new PackageStepReceipt { step = step.Name, status = "skipped" };
+            var receipt = new PackageStepReceipt { step = step.Name, status = "skipped", code = "package_step_skipped" };
             if (proceed)
             {
                 try
@@ -134,6 +135,8 @@ internal sealed class PackagePlan
                 }
                 catch (System.ComponentModel.Win32Exception) { receipt.status = "launch_failed"; }
                 catch (InvalidOperationException) { receipt.status = "launch_failed"; }
+                catch (UnauthorizedAccessException) { receipt.status = "permission_denied"; }
+                receipt.code = receipt.status == "ok" ? null : "package_" + receipt.status;
                 proceed = receipt.status == "ok";
             }
             receipts.Add(receipt);

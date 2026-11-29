@@ -17,7 +17,26 @@ from graphics_probe import inspect as inspect_graphics
 
 
 OPERATIONS = ("probe", "build", "test")
+COMMANDS = ("profiles", *OPERATIONS, "verify")
 OUTPUT_LIMIT = 8192
+PROFILE_NAME = r"[a-z0-9][a-z0-9-]{0,47}"
+
+
+def new_result(system, operation, profile):
+    return {
+        "version": 1, "operation": operation, "profile": profile, "system": system,
+        "status": "invalid_request", "exit_code": None, "build_dir": None,
+        "tools": {}, "steps": [], "message": "", "diagnostics": [],
+    }
+
+
+def failure(result, status, code, action, message, *, step=None, count=None, exit_code=None):
+    diagnostic = {"code": code, "action": action, "operation": result["operation"]}
+    if step is not None:
+        diagnostic["step"] = step
+    if count is not None:
+        diagnostic["count"] = count
+    return dict(result, status=status, exit_code=exit_code, message=message, diagnostics=[diagnostic])
 
 
 def string_list(value):
@@ -26,14 +45,21 @@ def string_list(value):
     )
 
 
-def load_profile(workspace, name):
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,47}", name):
-        raise ValueError("Invalid profile name")
+def read_profiles(workspace):
     config = json.loads((workspace / "workstation.json").read_text(encoding="utf-8"))
     if not isinstance(config, dict) or type(config.get("version")) is not int or config["version"] != 1:
         raise ValueError("Expected workstation.json version 1")
     profiles = config.get("profiles")
-    if not isinstance(profiles, dict) or name not in profiles:
+    if not isinstance(profiles, dict):
+        raise ValueError("Expected a profile object in workstation.json")
+    return profiles
+
+
+def load_profile(workspace, name):
+    if not isinstance(name, str) or not re.fullmatch(PROFILE_NAME, name):
+        raise ValueError("Invalid profile name")
+    profiles = read_profiles(workspace)
+    if name not in profiles:
         raise ValueError(f"Unknown profile: {name}")
     profile = profiles[name]
     if not isinstance(profile, dict) or not string_list(profile.get("tools")):
@@ -82,30 +108,40 @@ def output_tail(stream):
 
 def perform(workspace, operation, profile_name, timeout):
     system = platform.system()
-    result = {
-        "version": 1,
-        "operation": operation,
-        "profile": profile_name,
-        "system": system,
-        "status": "invalid_request",
-        "exit_code": None,
-        "build_dir": None,
-        "tools": {},
-        "steps": [],
-        "message": "",
-    }
+    result = new_result(system, operation, profile_name)
+    if operation not in COMMANDS or timeout < 1:
+        return failure(result, "invalid_request", "invalid_arguments", "check_arguments", "Invalid operation or timeout")
+    if operation == "verify":
+        stages = []
+        for stage in OPERATIONS:
+            outcome = perform(workspace, stage, profile_name, timeout)
+            stages.append(outcome)
+            if outcome["status"] != "ok":
+                break
+        return dict(outcome, operation="verify", stages=stages, skipped=list(OPERATIONS[len(stages):]))
     try:
         workspace = workspace.resolve()
+        if operation == "profiles":
+            profiles = sorted(name for name in read_profiles(workspace) if re.fullmatch(PROFILE_NAME, name))
+            return dict(result, status="ok", profiles=profiles)
         profile = load_profile(workspace, profile_name)
+    except PermissionError as error:
+        return failure(result, "permission_denied", "workspace_access_denied", "check_permissions", str(error))
+    except FileNotFoundError:
+        return failure(result, "invalid_request", "manifest_missing", "select_workspace", "workstation.json was not found")
+    except (OSError, RuntimeError, ValueError) as error:
+        return failure(result, "invalid_request", "invalid_configuration", "check_configuration", str(error))
+
+    try:
         build_dir = Path("build") / "workstation" / f"{profile_name}-{target_suffix(system)}"
         resolved_build_dir = workspace_path(workspace, build_dir)
         result["build_dir"] = build_dir.as_posix()
         missing_paths = [path for path in profile.get("required_paths", [])
                          if not workspace_path(workspace, path).exists()]
     except PermissionError as error:
-        return dict(result, status="permission_denied", message=str(error))
+        return failure(result, "permission_denied", "workspace_access_denied", "check_permissions", str(error))
     except (OSError, RuntimeError, ValueError) as error:
-        return dict(result, message=str(error))
+        return failure(result, "invalid_request", "invalid_workspace_path", "check_configuration", str(error))
 
     # Resolve executable paths once. The project file supplies the argument arrays.
     resolved_tools = {name: shutil.which(name) for name in profile["tools"]}
@@ -115,25 +151,28 @@ def perform(workspace, operation, profile_name, timeout):
     missing = [name for name, path in resolved_tools.items() if path is None]
     if missing or missing_paths:
         problems = []
+        diagnostics = []
         if missing:
             problems.append("Tools missing from PATH: " + ", ".join(missing))
+            diagnostics.append(dict(code="required_tools_missing", action="review_dependencies", operation=operation, count=len(missing)))
         if missing_paths:
             problems.append("Workspace files missing: " + ", ".join(missing_paths))
-        return dict(result, status="dependency_missing", message="\n".join(problems))
+            diagnostics.append(dict(code="required_files_missing", action="restore_project_files", operation=operation, count=len(missing_paths)))
+        return dict(result, status="dependency_missing", message="\n".join(problems), diagnostics=diagnostics)
     if operation == "probe":
         return dict(result, status="ok")
     if operation == "test" and not resolved_build_dir.is_dir():
-        return dict(result, status="precondition_failed", message="Run build with the same profile first")
+        return failure(result, "precondition_failed", "build_required", "run_build", "Run build with the same profile first")
 
     deadline = time.monotonic() + timeout
-    for arguments in profile[operation]:
+    for index, arguments in enumerate(profile[operation], 1):
         argv = [arguments[0], *(arg.replace("{build_dir}", build_dir.as_posix()) for arg in arguments[1:])]
         command = [str(Path(resolved_tools[argv[0]]).absolute()), *argv[1:]]
         step = {"argv": argv, "exit_code": None, "stdout": "", "stderr": ""}
         result["steps"].append(step)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return dict(result, status="timeout", message="Operation exceeded its time limit")
+            return failure(result, "timeout", "command_timeout", "review_timeout", "Operation exceeded its time limit", step=index)
         try:
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                 try:
@@ -145,28 +184,40 @@ def perform(workspace, operation, profile_name, timeout):
                     step["stdout"] = output_tail(stdout)
                     step["stderr"] = output_tail(stderr)
         except subprocess.TimeoutExpired:
-            return dict(result, status="timeout", message="Operation exceeded its time limit")
+            return failure(result, "timeout", "command_timeout", "review_timeout", "Operation exceeded its time limit", step=index)
         except PermissionError as error:
-            return dict(result, status="permission_denied", message=str(error))
+            return failure(result, "permission_denied", "command_access_denied", "check_permissions", str(error), step=index)
         except OSError as error:
-            return dict(result, status="launch_failed", message=str(error))
+            return failure(result, "launch_failed", "command_launch_failed", "check_executable", str(error), step=index)
 
         step["exit_code"] = completed.returncode
         if completed.returncode:
-            return dict(result, status="command_failed", exit_code=completed.returncode)
+            return failure(result, "command_failed", "command_nonzero", "review_step_log",
+                           f"Command step {index} exited with code {completed.returncode}", step=index, exit_code=completed.returncode)
 
     return dict(result, status="ok", exit_code=0)
 
 
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        result = new_result(platform.system(), None, None)
+        print(json.dumps(failure(result, "invalid_request", "invalid_arguments", "check_arguments", message)))
+        self.exit(2)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=OPERATIONS)
-    parser.add_argument("--profile", required=True)
+    parser = JsonArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=COMMANDS)
+    parser.add_argument("--profile", help="required for probe, build, test and verify")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
-    parser.add_argument("--timeout", type=int, default=300, help="operation timeout in seconds")
+    parser.add_argument("--timeout", type=int, default=300, help="timeout in seconds per operation (per stage for verify)")
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("--timeout must be a positive integer")
+    if args.operation == "profiles" and args.profile is not None:
+        parser.error("profiles does not accept --profile")
+    if args.operation != "profiles" and not args.profile:
+        parser.error(f"{args.operation} requires --profile")
     result = perform(args.workspace, args.operation, args.profile, args.timeout)
     print(json.dumps(result))
     return 0 if result["status"] == "ok" else 1

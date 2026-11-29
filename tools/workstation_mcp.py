@@ -11,9 +11,10 @@ from workstation import OPERATIONS, load_profile, perform
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DESCRIPTIONS = {
-    "probe": "Check whether the configured build and test tools are on PATH.",
+    "probe": "Check required tools and files for the selected profile.",
     "build": "Build the configured project with a selected profile.",
     "test": "Run tests against the selected profile's existing build.",
+    "verify": "Check, build and test the selected profile, stopping at the first failed stage.",
 }
 
 
@@ -46,6 +47,10 @@ def summarize(result):
     summary = {
         key: result[key] for key in ("version", "operation", "profile", "system", "status", "exit_code", "build_dir")
     } | {"tools": names, "steps": [{"exit_code": step["exit_code"]} for step in result["steps"]]}
+    summary["diagnostics"] = result.get("diagnostics", [])
+    if "stages" in result:
+        summary["stages"] = [summarize(stage) for stage in result["stages"]]
+        summary["skipped"] = result["skipped"]
     if "graphics" in result:
         summary["graphics"] = result["graphics"]
     return summary
@@ -135,6 +140,7 @@ def main():
     parser.add_argument("--profile", action="append", required=True)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--probe-only", action="store_true")
+    parser.add_argument("--enable-verify", action="store_true", help="expose the combined verify tool for trusted projects")
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("--timeout must be a positive integer")
@@ -143,10 +149,12 @@ def main():
         profiles = list(dict.fromkeys(args.profile))
         for name in profiles:
             load_profile(workspace, name)
-    except (OSError, RuntimeError, ValueError) as error:
-        parser.error(f"Could not load the workspace profiles: {error}")
+    except (OSError, RuntimeError, ValueError):
+        parser.error("Could not load the configured workspace profiles. Run the CLI probe for details.")
 
     operations = ("probe",) if args.probe_only else OPERATIONS
+    if args.enable_verify and not args.probe_only:
+        operations += ("verify",)
     server = WorkstationServer(workspace, profiles, operations, args.timeout)
     for line in sys.stdin.buffer:
         response = server.handle(line)

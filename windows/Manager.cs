@@ -76,7 +76,8 @@ internal sealed partial class Manager : Form
     private Button stopPlugin;
     private Button modelsPlugin;
     private readonly Dictionary<string, bool> wslPluginTools = new Dictionary<string, bool>(StringComparer.Ordinal);
-    private ProjectReport report = new ProjectReport();
+    private ProjectReport report = new ProjectReport(null, null, null);
+    private string profileLoadError;
     private PackagePlan packagePlan;
     private readonly Dictionary<string, EnvironmentCheck> checks = new Dictionary<string, EnvironmentCheck>(StringComparer.OrdinalIgnoreCase);
     private Button toolsButton;
@@ -433,9 +434,21 @@ internal sealed partial class Manager : Form
         busy = true;
         distros.Enabled = workspace.Enabled = profiles.Enabled = pluginList.Enabled = pluginFilter.Enabled = false;
         foreach (var button in actions) button.Enabled = false;
-        status.Text = description + "…";
-        try { await action(); status.Text = description + "结束"; }
-        catch (Exception error) { Log(error.Message); status.Text = description + "未完成"; ShowLog(true); }
+        var pendingStatus = description + "…";
+        status.Text = pendingStatus;
+        try
+        {
+            await action();
+            if (status.Text == pendingStatus) status.Text = description + "结束";
+        }
+        catch (Exception error)
+        {
+            var result = ProjectResult.TransportFailure("desktop", null, error);
+            LogDiagnostics(result);
+            Log(error.Message);
+            status.Text = description + "未完成";
+            ShowLog(true);
+        }
         finally
         {
             busy = false;
@@ -453,23 +466,31 @@ internal sealed partial class Manager : Form
 
     private void LoadProfiles()
     {
+        profileLoadError = null;
         profiles.Items.Clear();
         try
         {
             var path = workspace.Text.Trim();
-            if (path.Length == 0 || !Workstation.IsProject(path)) return;
+            if (path.Length == 0) return;
+            if (!Workstation.IsProject(path))
+            {
+                profileLoadError = "缺少 workstation.json 或项目运行脚本。";
+                return;
+            }
             profiles.Items.AddRange(ProjectWorkflow.Profiles(path));
             if (profiles.Items.Count > 0) profiles.SelectedIndex = 0;
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        catch (ArgumentException) { }
-        catch (InvalidOperationException) { }
+        catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+            error is ArgumentException || error is InvalidOperationException)
+        {
+            profileLoadError = "读取项目配置失败 · " + error.Message;
+        }
     }
 
     private void ResetReport()
     {
-        report = new ProjectReport();
+        report = new ProjectReport(distros.SelectedItems.Count == 0 ? null : Current().Name,
+            workspace.Text.Trim(), profiles.SelectedItem as string);
         packagePlan = null;
         UpdateStage();
         RenderPlugins();
@@ -481,9 +502,11 @@ internal sealed partial class Manager : Form
             profiles.SelectedItem == null ? "请选择包含 workstation.json 的项目目录与构建预设。" :
             report.Ready ? "项目已就绪 · 构建和测试均已通过" : "项目待验收";
         var missing = report.Probe?.tools?.Where(tool => !tool.Value).Select(tool => tool.Key).ToArray();
-        dependencyState.Text = missing?.Length > 0 ? "缺少工具：" + string.Join("、", missing) :
+        var guidance = report.Blocker?.diagnostics?.FirstOrDefault()?.Guidance;
+        dependencyState.Text = profileLoadError ?? (missing?.Length > 0 ? "缺少工具：" + string.Join("、", missing) :
+            guidance != null ? "下一步 · " + guidance :
             report.Probe == null ? "选择「构建并测试」可依次运行检查、构建和测试。" :
-            report.Probe.Passed ? "项目所需工具已就绪。" : "项目检查未通过，请查看下方结果和操作日志。";
+            report.Probe.Passed ? "项目所需工具已就绪。" : "项目检查未通过，请查看下方结果和操作日志。");
         if (packagePlan?.Manual.Length > 0) dependencyState.Text += "  ·  需手动处理：" + string.Join("、", packagePlan.Manual);
         readiness.BeginUpdate();
         try
@@ -521,11 +544,15 @@ internal sealed partial class Manager : Form
         if (result != null)
         {
             evidence = result.status;
+            var diagnostics = result.diagnostics ?? new ProjectDiagnostic[0];
+            if (diagnostics.Length > 0) evidence += " · " + string.Join("、", diagnostics.Select(issue => issue.code));
             if (result.exit_code.HasValue) evidence += " · 退出码 " + result.exit_code.Value;
             if (!string.IsNullOrWhiteSpace(result.message)) evidence += " · " + result.message.Replace('\n', ' ');
             else if (result.operation == "probe" && result.tools != null) evidence += " · " + string.Join(", ", result.tools.Keys);
         }
-        var row = new ListViewItem(new[] { name, ProjectWorkflow.DescribeStatus(result), evidence }) { ToolTipText = evidence };
+        var guidance = result?.diagnostics?.Select(issue => issue.Guidance) ?? Enumerable.Empty<string>();
+        var row = new ListViewItem(new[] { name, ProjectWorkflow.DescribeStatus(result), evidence })
+        { ToolTipText = string.Join(Environment.NewLine, new[] { evidence }.Concat(guidance)), Tag = result };
         if (result != null) row.ForeColor = result.Passed ? Color.FromArgb(15, 103, 71) : Color.FromArgb(144, 67, 14);
         readiness.Items.Add(row);
     }
@@ -588,16 +615,54 @@ internal sealed partial class Manager : Form
 
     private Task BuildAndTest() => RunProject("all");
 
+    private Task RunNextProjectAction()
+    {
+        switch (report.NextAction)
+        {
+            case "review_dependencies": return OpenProjectDependencies();
+            case "export_report": return ExportReport();
+            case "restore_project_files":
+            case "check_configuration":
+            case "select_workspace":
+            case "check_runner":
+            case "review_timeout":
+            case "check_permissions":
+            case "check_executable":
+            case "review_step_log":
+                ShowLog(true);
+                status.Text = "已展开故障日志";
+                return Task.CompletedTask;
+            default: return BuildAndTest();
+        }
+    }
+
     private async Task RunProject(string operation)
     {
         var distro = Current();
         var path = ProjectPath();
         if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
+        if (!report.Matches(distro.Name, path, profile))
+            report = new ProjectReport(distro.Name, path, profile);
         output.Clear();
         var linuxPath = await Wsl.LinuxPath(distro.Name, path);
         Log(distro.Name + " · " + linuxPath + " · " + profile);
 
-        if (operation == "probe" || operation == "all" || report.Probe?.Passed != true)
+        if (operation == "all")
+        {
+            await ProjectWorkflow.Verify(async stage =>
+            {
+                if (stage != "probe") return await RecordProjectOperation(report, distro.Name, linuxPath, profile, stage);
+                await RefreshPlan(distro.Name, linuxPath, profile);
+                return report.Probe;
+            });
+            status.Text = report.Ready ? "项目验收通过" : report.Probe?.Passed != true
+                ? (report.Probe?.status == "dependency_missing" ? "项目依赖待处理" : "项目检查未通过") : report.Build?.Passed != true
+                ? "构建失败，测试已跳过" : "项目测试失败";
+            if (!report.Ready && report.Probe?.status != "dependency_missing") ShowLog(true);
+            return;
+        }
+
+        if (operation == "probe" || report.Probe?.Passed != true)
         {
             await RefreshPlan(distro.Name, linuxPath, profile);
             if (operation == "probe")
@@ -609,22 +674,15 @@ internal sealed partial class Manager : Form
             }
             if (report.Probe?.Passed != true)
             {
+                status.Text = report.Probe?.status == "dependency_missing" ? "项目依赖待处理" : "项目检查未通过";
                 if (report.Probe?.status != "dependency_missing") ShowLog(true);
                 return;
             }
         }
 
-        if (operation == "all")
-        {
-            await RecordProjectOperation(report, distro.Name, linuxPath, profile, "build");
-            if (report.Build?.Passed == true) await RecordProjectOperation(report, distro.Name, linuxPath, profile, "test");
-            if (!report.Ready) ShowLog(true);
-        }
-        else
-        {
-            await RecordProjectOperation(report, distro.Name, linuxPath, profile, operation);
-            if ((operation == "build" ? report.Build : report.Test)?.Passed != true) ShowLog(true);
-        }
+        var outcome = await RecordProjectOperation(report, distro.Name, linuxPath, profile, operation);
+        status.Text = (operation == "build" ? "构建" : "测试") + (outcome.Passed ? "通过" : "未通过");
+        if (!outcome.Passed) ShowLog(true);
     }
 
     private async Task RefreshPlan(string distro, string linuxPath, string profile)
@@ -698,7 +756,7 @@ internal sealed partial class Manager : Form
                     report.PendingPackages = null;
                 }
                 foreach (var step in result.Steps)
-                    Log(step.step + " · " + step.status + (step.exit_code.HasValue ? " · 退出码 " + step.exit_code.Value : ""));
+                    Log(step.step + " · " + (step.code ?? step.status) + (step.exit_code.HasValue ? " · 退出码 " + step.exit_code.Value : ""));
                 if (result.RecheckError != null) Log("复检未完成 · " + result.RecheckError);
                 else Log(result.After?.Install.Length > 0
                     ? "复检后仍缺少 · " + string.Join("、", result.After.Install) : "软件包复检已完成。");
@@ -714,7 +772,8 @@ internal sealed partial class Manager : Form
                     else
                     {
                         packagePlan = null;
-                        report.Record(new ProjectResult { operation = "probe", status = "launch_failed", message = "安装后尚未完成项目复检。" });
+                        report.Record(new ProjectResult { operation = "probe", status = "launch_failed", message = "安装后尚未完成项目复检。",
+                            diagnostics = new[] { new ProjectDiagnostic { code = "package_recheck_failed", action = "check_runner", operation = "probe" } } });
                     }
                 }
                 break;
@@ -737,16 +796,21 @@ internal sealed partial class Manager : Form
         return Task.CompletedTask;
     }
 
-    private async Task RecordProjectOperation(ProjectReport current, string distro, string path, string profile, string operation)
+    private async Task<ProjectResult> RecordProjectOperation(ProjectReport current, string distro, string path, string profile, string operation)
     {
+        var stageName = operation == "probe" ? "检查" : operation == "build" ? "构建" : "测试";
+        status.Text = "正在" + stageName + " · " + profile;
+        var timer = Stopwatch.StartNew();
         ProjectResult result;
         try { result = await ProjectWorkflow.Execute(distro, path, profile, operation); }
         catch (Exception error)
         {
-            result = new ProjectResult { operation = operation, status = "launch_failed", message = error.Message };
+            result = ProjectResult.TransportFailure(operation, profile, error);
         }
         current.Record(result);
-        Log(operation + " · " + result.status + (result.exit_code.HasValue ? " · 退出码 " + result.exit_code.Value : ""));
+        Log(operation + " · " + result.status + (result.exit_code.HasValue ? " · 退出码 " + result.exit_code.Value : "") +
+            " · " + timer.Elapsed.TotalSeconds.ToString("0.0") + " 秒");
+        LogDiagnostics(result);
         if (!string.IsNullOrWhiteSpace(result.message)) Log(result.message);
         if (!string.IsNullOrWhiteSpace(result.build_dir)) Log("构建目录 · " + result.build_dir);
         if (result.graphics != null) LogGraphics(result.graphics);
@@ -756,6 +820,14 @@ internal sealed partial class Manager : Form
             if (!string.IsNullOrWhiteSpace(step.stderr)) Log(step.stderr);
         }
         RenderReport();
+        status.Text = stageName + (result.Passed ? "通过" : "未通过");
+        return result;
+    }
+
+    private void LogDiagnostics(ProjectResult result)
+    {
+        foreach (var issue in result.diagnostics ?? new ProjectDiagnostic[0])
+            Log(issue.code + (issue.step.HasValue ? " · 步骤 " + issue.step : "") + " · " + issue.Guidance);
     }
 
     private void LogGraphics(GraphicsProbe graphics)
@@ -803,9 +875,14 @@ internal sealed partial class Manager : Form
         distroDefault.Enabled = !busy && selected != null && !selected.Default;
         projectNext.Enabled = !busy && ready;
         probeButton.Enabled = buildButton.Enabled = testButton.Enabled = runAllButton.Enabled = project;
+        runAllButton.Text = report.NextAction == "review_dependencies" ? "处理依赖…" :
+            report.NextAction == "export_report" ? "导出报告…" : report.NextAction == "run_build" || report.NextAction == "verify"
+            ? "构建并测试" : "查看故障…";
         browseDependencies.Enabled = project && report.Probe?.tools?.Any(tool => !tool.Value) == true;
+        browseDependencies.Visible = report.NextAction != "review_dependencies";
         localAiButton.Enabled = !busy && ready;
         exportButton.Enabled = project && (report.Probe != null || report.LocalAi != null || report.Codex != null);
+        exportButton.Visible = report.NextAction != "export_report";
         toolsButton.Enabled = !busy && check?.BasicTools?.HasMissing == true;
         if (selected == null) checkStatus.Text = "选择一个发行版开始，或从上方安装新发行版。";
         else if (check == null) checkStatus.Text = "检查 " + selected.Name + " 的版本、Python 和开发工具。";

@@ -221,9 +221,20 @@ internal sealed partial class Manager
         card.Controls.Add(dependencyState, 0, 4);
 
         SetupList(readiness, "项目就绪报告", ("检查项", 145), ("状态", 110), ("证据", 140));
+        readiness.ItemActivate += (_, __) =>
+        {
+            if (readiness.SelectedItems.Count > 0 && readiness.SelectedItems[0].Tag is ProjectResult result && !result.Passed)
+            {
+                LogDiagnostics(result);
+                if (!string.IsNullOrWhiteSpace(result.message)) Log(result.message);
+                foreach (var step in result.steps ?? new ProjectStep[0])
+                    if (!string.IsNullOrWhiteSpace(step.stderr)) Log(step.stderr);
+                ShowLog(true);
+            }
+        };
         card.Controls.Add(readiness, 0, 6);
         var bar = Toolbar();
-        runAllButton = Add(bar, "构建并测试", "构建并测试", BuildAndTest, true);
+        runAllButton = Add(bar, "构建并测试", "执行项目下一步", RunNextProjectAction, true);
         probeButton = Add(bar, "检查项目", "检查项目环境", () => RunProject("probe"));
         buildButton = Add(bar, "仅构建", "构建项目", () => RunProject("build"));
         testButton = Add(bar, "仅测试", "测试项目", () => RunProject("test"));
