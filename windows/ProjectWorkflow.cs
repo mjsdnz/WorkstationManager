@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 internal sealed class ProjectStep
@@ -54,6 +55,7 @@ internal sealed class ProjectResult
     public ProjectStep[] steps { get; set; }
     public GraphicsProbe graphics { get; set; }
     public ProjectDiagnostic[] diagnostics { get; set; }
+    public string[] capabilities { get; set; }
     internal bool Passed => status == "ok" && (operation == "probe" || exit_code == 0);
 
     internal static ProjectResult TransportFailure(string operation, string profile, Exception error)
@@ -86,6 +88,7 @@ internal sealed class ProjectDiagnostic
                 case "restore_project_files": return "按项目说明补齐缺失文件或 Git 子模块。";
                 case "run_build": return "先用同一发行版和预设构建。";
                 case "review_timeout": return "查看最后一个步骤及日志，确认后重试。";
+                case "retry_operation": return "任务已取消，可以重新验收项目。";
                 case "check_permissions": return "检查当前用户访问工作区与工具的权限。";
                 case "check_executable": return "检查可执行文件、PATH 和依赖。";
                 case "review_step_log": return "查看失败步骤的退出码和日志。";
@@ -173,10 +176,10 @@ internal static class ProjectWorkflow
 {
     private static readonly string[] VerificationStages = { "probe", "build", "test" };
 
-    internal static async Task Verify(Func<string, Task<ProjectResult>> execute)
+    internal static async Task Verify(Func<string, Task<ProjectResult>> execute, Func<bool> stopRequested)
     {
         foreach (var stage in VerificationStages)
-            if (!(await execute(stage)).Passed) return;
+            if (stopRequested() || !(await execute(stage)).Passed) return;
     }
 
     internal static string[] Profiles(string workspace)
@@ -188,10 +191,13 @@ internal static class ProjectWorkflow
             .OrderBy(name => name == "make-gcc" ? 0 : name == "make-clang" ? 1 : 2).ThenBy(name => name, StringComparer.Ordinal).ToArray();
     }
 
-    internal static async Task<ProjectResult> Execute(string distro, string workspace, string profile, string operation)
+    internal static async Task<ProjectResult> Execute(string distro, string workspace, string profile, string operation,
+        CancellationToken stop = default(CancellationToken))
     {
-        var output = await Wsl.InDistroWithTimeout(distro, 315, "python3", "-B", workspace.TrimEnd('/') + "/tools/workstation.py",
-            operation, "--workspace", workspace, "--profile", profile, "--timeout", "300");
+        var arguments = new[] { "python3", "-B", workspace.TrimEnd('/') + "/tools/workstation.py",
+            operation, "--workspace", workspace, "--profile", profile, "--timeout", "300" };
+        if (stop.CanBeCanceled) arguments = arguments.Concat(new[] { "--cancel-on-stdin-eof" }).ToArray();
+        var output = await Wsl.InDistroWithCancellation(distro, 315, stop, arguments);
         ProjectResult result;
         try { result = Workstation.Json.Deserialize<ProjectResult>(output.Output); }
         catch (ArgumentException) { result = null; }
@@ -205,6 +211,7 @@ internal static class ProjectWorkflow
     {
         if (result == null) return "未验证";
         if (result.Passed) return "已满足";
+        if (result.status == "cancelled") return "已取消";
         return result.status == "dependency_missing" || result.status == "precondition_failed" ? "缺少" : "验证失败";
     }
 }

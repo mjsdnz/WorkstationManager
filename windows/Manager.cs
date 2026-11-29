@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -88,6 +89,9 @@ internal sealed partial class Manager : Form
     private Button localAiButton;
     private Button exportButton;
     private bool busy;
+    private CancellationTokenSource projectStop;
+    private bool projectCancellationRequested;
+    private bool closeAfterRun;
     private bool refreshingDistros;
     private bool renderingPlugins;
     private readonly List<Button> actions = new List<Button>();
@@ -107,6 +111,22 @@ internal sealed partial class Manager : Form
         };
         ResetReport();
         Shown += async (_, __) => await Run("读取发行版", RefreshList);
+        FormClosing += (_, e) =>
+        {
+            if (!busy || e.CloseReason != CloseReason.UserClosing) return;
+            e.Cancel = true;
+            if (projectStop != null)
+            {
+                if (closeAfterRun || !Confirm("取消当前项目操作，等待子进程停止后关闭？")) return;
+                closeAfterRun = true;
+                RequestProjectStop();
+            }
+            else
+            {
+                closeAfterRun = true;
+                status.Text = "当前操作结束后关闭窗口。";
+            }
+        };
     }
 
     private PluginEntry SelectedPlugin() => pluginList.SelectedItems.Count == 0 ? null : (PluginEntry)pluginList.SelectedItems[0].Tag;
@@ -455,7 +475,21 @@ internal sealed partial class Manager : Form
             distros.Enabled = workspace.Enabled = profiles.Enabled = pluginList.Enabled = pluginFilter.Enabled = true;
             foreach (var button in actions) button.Enabled = true;
             UpdateStage();
+            if (closeAfterRun)
+            {
+                closeAfterRun = false;
+                BeginInvoke(new Action(Close));
+            }
         }
+    }
+
+    private void RequestProjectStop()
+    {
+        if (projectStop == null || projectStop.IsCancellationRequested) return;
+        cancelTask.Enabled = false;
+        status.Text = "正在取消 · 等待项目进程退出";
+        projectCancellationRequested = true;
+        projectStop.Cancel();
     }
 
     private void Log(string line)
@@ -638,6 +672,7 @@ internal sealed partial class Manager : Form
 
     private async Task RunProject(string operation)
     {
+        projectCancellationRequested = false;
         var distro = Current();
         var path = ProjectPath();
         if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
@@ -654,8 +689,10 @@ internal sealed partial class Manager : Form
                 if (stage != "probe") return await RecordProjectOperation(report, distro.Name, linuxPath, profile, stage);
                 await RefreshPlan(distro.Name, linuxPath, profile);
                 return report.Probe;
-            });
-            status.Text = report.Ready ? "项目验收通过" : report.Probe?.Passed != true
+            }, () => closeAfterRun || projectCancellationRequested);
+            if (closeAfterRun) return;
+            status.Text = report.Blocker?.status == "cancelled" ? "项目操作已取消" : report.Ready ? "项目验收通过" :
+                projectCancellationRequested ? "当前步骤已结束，未启动后续阶段" : report.Probe?.Passed != true
                 ? (report.Probe?.status == "dependency_missing" ? "项目依赖待处理" : "项目检查未通过") : report.Build?.Passed != true
                 ? "构建失败，测试已跳过" : "项目测试失败";
             if (!report.Ready && report.Probe?.status != "dependency_missing") ShowLog(true);
@@ -680,8 +717,9 @@ internal sealed partial class Manager : Form
             }
         }
 
+        if (closeAfterRun) return;
         var outcome = await RecordProjectOperation(report, distro.Name, linuxPath, profile, operation);
-        status.Text = (operation == "build" ? "构建" : "测试") + (outcome.Passed ? "通过" : "未通过");
+        status.Text = outcome.status == "cancelled" ? "项目操作已取消" : (operation == "build" ? "构建" : "测试") + (outcome.Passed ? "通过" : "未通过");
         if (!outcome.Passed) ShowLog(true);
     }
 
@@ -802,10 +840,19 @@ internal sealed partial class Manager : Form
         status.Text = "正在" + stageName + " · " + profile;
         var timer = Stopwatch.StartNew();
         ProjectResult result;
-        try { result = await ProjectWorkflow.Execute(distro, path, profile, operation); }
-        catch (Exception error)
+        var canStop = (operation == "build" || operation == "test") &&
+            current.Probe?.capabilities?.Contains("cancel_on_stdin_eof") == true;
+        using (var stop = canStop ? new CancellationTokenSource() : null)
         {
-            result = ProjectResult.TransportFailure(operation, profile, error);
+            projectStop = stop;
+            cancelTask.Visible = cancelTask.Enabled = canStop;
+            try { result = await ProjectWorkflow.Execute(distro, path, profile, operation, stop?.Token ?? CancellationToken.None); }
+            catch (Exception error) { result = ProjectResult.TransportFailure(operation, profile, error); }
+            finally
+            {
+                projectStop = null;
+                cancelTask.Visible = cancelTask.Enabled = false;
+            }
         }
         current.Record(result);
         Log(operation + " · " + result.status + (result.exit_code.HasValue ? " · 退出码 " + result.exit_code.Value : "") +
@@ -820,7 +867,7 @@ internal sealed partial class Manager : Form
             if (!string.IsNullOrWhiteSpace(step.stderr)) Log(step.stderr);
         }
         RenderReport();
-        status.Text = stageName + (result.Passed ? "通过" : "未通过");
+        status.Text = stageName + (result.status == "cancelled" ? "已取消" : result.Passed ? "通过" : "未通过");
         return result;
     }
 
@@ -876,7 +923,7 @@ internal sealed partial class Manager : Form
         projectNext.Enabled = !busy && ready;
         probeButton.Enabled = buildButton.Enabled = testButton.Enabled = runAllButton.Enabled = project;
         runAllButton.Text = report.NextAction == "review_dependencies" ? "处理依赖…" :
-            report.NextAction == "export_report" ? "导出报告…" : report.NextAction == "run_build" || report.NextAction == "verify"
+            report.NextAction == "export_report" ? "导出报告…" : report.NextAction == "run_build" || report.NextAction == "verify" || report.NextAction == "retry_operation"
             ? "构建并测试" : "查看故障…";
         browseDependencies.Enabled = project && report.Probe?.tools?.Any(tool => !tool.Value) == true;
         browseDependencies.Visible = report.NextAction != "review_dependencies";

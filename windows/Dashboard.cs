@@ -14,6 +14,7 @@ internal sealed partial class Manager
     private readonly Panel pageHost = new Panel { Dock = DockStyle.Fill };
     private readonly Label pageTitle = new Label();
     private readonly Label targetLabel = new Label();
+    private readonly Button cancelTask = new Button { Text = "取消任务", Visible = false, Enabled = false };
     private readonly Label wslSummary = new Label();
     private readonly Label dependencyState = new Label();
     private readonly Label pluginDetails = new Label();
@@ -102,7 +103,15 @@ internal sealed partial class Manager
 
         status.Text = "就绪";
         TextRow(status);
-        dashboard.Controls.Add(status, 0, 3);
+        var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 132));
+        footer.Controls.Add(status, 0, 0);
+        StyleButton(cancelTask, false);
+        cancelTask.Dock = DockStyle.Fill;
+        cancelTask.Click += (_, __) => RequestProjectStop();
+        footer.Controls.Add(cancelTask, 1, 0);
+        dashboard.Controls.Add(footer, 0, 3);
         shell.Controls.Add(dashboard, 1, 0);
         Controls.Add(shell);
         ShowPage(0);

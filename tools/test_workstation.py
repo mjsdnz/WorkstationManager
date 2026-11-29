@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +77,45 @@ class WorkstationContractTest(unittest.TestCase):
         self.write_profile([[sys.executable, "-c", "import time; time.sleep(5)"]])
         result = perform(self.workspace, "build", "example", 1)
         self.assertEqual((result["status"], result["exit_code"]), ("timeout", None))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process groups")
+    def test_eof_cancels_build_and_its_child(self):
+        self.check_child_stop(cancel=True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process groups")
+    def test_timeout_stops_build_and_its_child(self):
+        self.check_child_stop(cancel=False)
+
+    def check_child_stop(self, cancel):
+        child = "import time; time.sleep(30)"
+        command = (
+            "import subprocess,sys,time; from pathlib import Path; "
+            f"child=subprocess.Popen([sys.executable,'-c',{child!r}]); "
+            "Path('child.pid').write_text(str(child.pid)); time.sleep(30)"
+        )
+        self.write_profile([[sys.executable, "-c", command], [sys.executable, "--version"]])
+        cli = Path(__file__).with_name("workstation.py")
+        marker = self.workspace / "child.pid"
+        args = [sys.executable, "-B", str(cli), "build", "--workspace", str(self.workspace),
+                "--profile", "example", "--timeout", "6" if cancel else "2"]
+        if cancel:
+            args.append("--cancel-on-stdin-eof")
+        with subprocess.Popen(args,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            deadline = time.monotonic() + 4
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.025)
+            self.assertTrue(marker.exists())
+            output, _ = process.communicate(timeout=8)
+        self.assertEqual(process.returncode, 1)
+        result = json.loads(output)
+        self.assertEqual((result["status"], result["exit_code"], len(result["steps"])), ("cancelled" if cancel else "timeout", None, 1))
+        self.assertEqual(result["diagnostics"][0]["code"], "command_cancelled" if cancel else "command_timeout")
+        state = Path("/proc") / marker.read_text() / "stat"
+        try:
+            self.assertEqual(state.read_text().split(") ", 1)[1][0], "Z")
+        except FileNotFoundError:
+            pass
 
     def test_required_paths_are_checked_by_probe_and_build(self):
         self.write_profile([[sys.executable, "-c", "raise SystemExit(8)"]])

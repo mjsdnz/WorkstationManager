@@ -34,6 +34,12 @@ wsl.exe -d ArchLinux --cd /mnt/d/GPTWorkSpace/WorkstationManager --exec python3 
 
 MCP 默认保留原来的 `probe`、`build`、`test`。如需连续验收，在已有的服务启动参数末尾加 `--enable-verify`；若同时指定 `--probe-only`，仅公开 `probe`。每个工具只接受 `{"profile":"预先允许的预设"}`。使用可信项目，其配置包含可执行的构建和测试步骤。Windows 窗口保留逐步调用 v1 执行器，方便接入已有只提供三种操作的项目脚本。
 
+### 构建与测试的取消
+
+Windows 界面在项目的 `probe` 报告 `cancel_on_stdin_eof` 能力后，为 WSL 构建和测试显示「取消任务」。POSIX 控制器可对 `build` 和 `test` 传入 `--cancel-on-stdin-eof`，启动时保持标准输入管道打开，写入取消信号或关闭管道即请求取消。运行器终止当前步骤的进程组并等待直接子进程退出，然后报告取消。主动创建新会话或进程组的任务需要项目自行清理。WSL 内构建或测试超时也会终止当前命令的进程组。
+
+取消构建后，连续验收跳过测试。取消测试时保留已通过的构建记录。关闭窗口时可确认取消支持取消的项目操作，随后等待进程结束再关闭。正在提交的软件包操作会完成当前工作流，包括复检，然后关闭窗口。已有旧版项目脚本仍能运行原有指令。
+
 ## 机器可读的结果
 
 项目操作及参数错误向 stdout 写一条 JSON，`--help` 输出帮助文本。Shell 返回码为 `0`（通过）、`1`（操作失败）或 `2`（命令参数错误）。JSON 继续使用 `version: 1` 并保留原有字段。
@@ -58,6 +64,7 @@ MCP 工具执行失败时用 `isError` 和同样的诊断字段。MCP 只返回�
 | `build_required` | `precondition_failed` | `run_build` | 使用同一环境和预设构建。 |
 | `command_nonzero` | `command_failed` | `review_step_log` | 查看失败步骤和实际退出码。 |
 | `command_timeout` / `wsl_timeout` | `timeout` | `review_timeout` | 查看最后一步及日志，确认后重试。 |
+| `command_cancelled` | `cancelled` | `retry_operation` | 确认当前项目和预设后重新运行，子进程退出码为空。 |
 | `workspace_access_denied` / `command_access_denied` | `permission_denied` | `check_permissions` | 检查当前用户对工作区或工具的权限。 |
 | `command_launch_failed` | `launch_failed` | `check_executable` | 核对命令、PATH 和依赖。 |
 | `wsl_invocation_failed` / `invalid_runner_result` / `package_recheck_failed` | `launch_failed` | `check_runner` | Windows 管理器中检查 WSL、Python、项目脚本和复检日志。 |

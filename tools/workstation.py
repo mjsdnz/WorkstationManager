@@ -9,8 +9,11 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 
 from graphics_probe import inspect as inspect_graphics
@@ -106,7 +109,41 @@ def output_tail(stream):
     return ("[earlier output omitted]\n" if size > OUTPUT_LIMIT else "") + body
 
 
-def perform(workspace, operation, profile_name, timeout):
+class CommandCancelled(Exception):
+    pass
+
+
+def run_command(command, workspace, stdout, stderr, remaining, cancelled):
+    if os.name != "posix":
+        return subprocess.run(command, cwd=workspace, stdin=subprocess.DEVNULL, stdout=stdout,
+                              stderr=stderr, timeout=remaining, check=False).returncode
+
+    deadline = time.monotonic() + remaining
+    with subprocess.Popen(command, cwd=workspace, stdin=subprocess.DEVNULL, stdout=stdout,
+                          stderr=stderr, start_new_session=True) as process:
+        try:
+            if cancelled is None:
+                return process.wait(timeout=remaining)
+            while True:
+                if cancelled.is_set():
+                    raise CommandCancelled()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(command, remaining)
+                try:
+                    return process.wait(timeout=min(left, 0.1))
+                except subprocess.TimeoutExpired:
+                    continue
+        except (CommandCancelled, subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+
+
+def perform(workspace, operation, profile_name, timeout, cancelled=None):
     system = platform.system()
     result = new_result(system, operation, profile_name)
     if operation not in COMMANDS or timeout < 1:
@@ -114,7 +151,7 @@ def perform(workspace, operation, profile_name, timeout):
     if operation == "verify":
         stages = []
         for stage in OPERATIONS:
-            outcome = perform(workspace, stage, profile_name, timeout)
+            outcome = perform(workspace, stage, profile_name, timeout, cancelled)
             stages.append(outcome)
             if outcome["status"] != "ok":
                 break
@@ -160,12 +197,14 @@ def perform(workspace, operation, profile_name, timeout):
             diagnostics.append(dict(code="required_files_missing", action="restore_project_files", operation=operation, count=len(missing_paths)))
         return dict(result, status="dependency_missing", message="\n".join(problems), diagnostics=diagnostics)
     if operation == "probe":
-        return dict(result, status="ok")
+        return dict(result, status="ok", capabilities=["cancel_on_stdin_eof"] if os.name == "posix" else [])
     if operation == "test" and not resolved_build_dir.is_dir():
         return failure(result, "precondition_failed", "build_required", "run_build", "Run build with the same profile first")
 
     deadline = time.monotonic() + timeout
     for index, arguments in enumerate(profile[operation], 1):
+        if cancelled is not None and cancelled.is_set():
+            return failure(result, "cancelled", "command_cancelled", "retry_operation", "Operation cancelled", step=index)
         argv = [arguments[0], *(arg.replace("{build_dir}", build_dir.as_posix()) for arg in arguments[1:])]
         command = [str(Path(resolved_tools[argv[0]]).absolute()), *argv[1:]]
         step = {"argv": argv, "exit_code": None, "stdout": "", "stderr": ""}
@@ -176,24 +215,23 @@ def perform(workspace, operation, profile_name, timeout):
         try:
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                 try:
-                    completed = subprocess.run(
-                        command, cwd=workspace, stdin=subprocess.DEVNULL,
-                        stdout=stdout, stderr=stderr, timeout=remaining, check=False,
-                    )
+                    exit_code = run_command(command, workspace, stdout, stderr, remaining, cancelled)
                 finally:
                     step["stdout"] = output_tail(stdout)
                     step["stderr"] = output_tail(stderr)
         except subprocess.TimeoutExpired:
             return failure(result, "timeout", "command_timeout", "review_timeout", "Operation exceeded its time limit", step=index)
+        except CommandCancelled:
+            return failure(result, "cancelled", "command_cancelled", "retry_operation", "Operation cancelled", step=index)
         except PermissionError as error:
             return failure(result, "permission_denied", "command_access_denied", "check_permissions", str(error), step=index)
         except OSError as error:
             return failure(result, "launch_failed", "command_launch_failed", "check_executable", str(error), step=index)
 
-        step["exit_code"] = completed.returncode
-        if completed.returncode:
+        step["exit_code"] = exit_code
+        if exit_code:
             return failure(result, "command_failed", "command_nonzero", "review_step_log",
-                           f"Command step {index} exited with code {completed.returncode}", step=index, exit_code=completed.returncode)
+                           f"Command step {index} exited with code {exit_code}", step=index, exit_code=exit_code)
 
     return dict(result, status="ok", exit_code=0)
 
@@ -211,6 +249,7 @@ def main():
     parser.add_argument("--profile", help="required for probe, build, test and verify")
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--timeout", type=int, default=300, help="timeout in seconds per operation (per stage for verify)")
+    parser.add_argument("--cancel-on-stdin-eof", action="store_true", help="cancel on stdin data or EOF (POSIX build/test controllers only)")
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("--timeout must be a positive integer")
@@ -218,7 +257,23 @@ def main():
         parser.error("profiles does not accept --profile")
     if args.operation != "profiles" and not args.profile:
         parser.error(f"{args.operation} requires --profile")
-    result = perform(args.workspace, args.operation, args.profile, args.timeout)
+    cancelled = None
+    if args.cancel_on_stdin_eof:
+        if os.name != "posix" or args.operation not in ("build", "test"):
+            parser.error("--cancel-on-stdin-eof is supported for POSIX build and test")
+        cancelled = threading.Event()
+
+        def watch_input():
+            # Read the pipe directly so interpreter shutdown never waits on a buffered-reader lock.
+            try:
+                os.read(sys.stdin.fileno(), 1)
+            except OSError:
+                pass
+            finally:
+                cancelled.set()
+
+        threading.Thread(target=watch_input, daemon=True).start()
+    result = perform(args.workspace, args.operation, args.profile, args.timeout, cancelled)
     print(json.dumps(result))
     return 0 if result["status"] == "ok" else 1
 
