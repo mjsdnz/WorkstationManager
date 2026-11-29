@@ -36,7 +36,10 @@ internal sealed class PackagePlan
         { "clang++", new[] { "clang", "clang", "clang" } },
         { "cmake", new[] { "cmake", "cmake", "cmake" } },
         { "ctest", new[] { "cmake", "cmake", "cmake" } },
-        { "ninja", new[] { "ninja", "ninja-build", "ninja-build" } }
+        { "ninja", new[] { "ninja", "ninja-build", "ninja-build" } },
+        { "glslc", new[] { "shaderc", "glslc", "glslc" } },
+        { "spirv-as", new[] { "spirv-tools", "spirv-tools", "spirv-tools" } },
+        { "spirv-val", new[] { "spirv-tools", "spirv-tools", "spirv-tools" } }
     };
 
     internal string[] Present;

@@ -8,7 +8,7 @@ import subprocess
 import time
 
 
-TOOLS = ("slangc", "glslc", "spirv-val", "clang-cl", "lld-link", "xwin")
+TOOLS = ("slangc", "glslc", "spirv-as", "spirv-val", "clang-cl", "lld-link", "xwin")
 DEVICE_KEYS = {"deviceName": "name", "driverName": "driver", "apiVersion": "api_version"}
 
 

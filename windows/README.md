@@ -22,6 +22,8 @@ Windows 桌面应用，用于管理 WSL、接入项目工具链和准备本地 A
 
 选择 `graphics-linux` 后运行「检查项目」，可在就绪报告中分别查看 WSL 与 Windows Vulkan 设备。操作结果还会列出工作区挂载类型、WSLg 套接字和可选图形工具。Windows 枚举通过 WSL 互操作调用可用的 `vulkaninfo.exe`，缺失或不可访问时显示未验证。
 
+选择 `graphics-shaders` 可编译 GLSL 示例，选择 `graphics-spirv-smoke` 可使用 SPIRV-Tools 汇编和验证示例。点击「检查项目」可查看缺失工具，点击「构建」「测试」可查看生成与验证结果。报告保存在该预设的构建目录。
+
 ## 从源码构建
 
 在仓库根目录运行 `powershell -NoProfile -File .\windows\Build.ps1`。构建产物在 `build/windows-manager`，压缩包在 `dist/WorkstationManager-Windows.zip`。项目没有外部 NuGet 依赖。

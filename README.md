@@ -31,6 +31,8 @@ powershell -NoProfile -File .\windows\Build.ps1
 
 图形项目可为预设设置 `"graphics": true`，让 `probe` 附带挂载类型、可选工具、WSLg 套接字和 Linux／Windows Vulkan 设备枚举结果。可以用 `graphics-linux` 预设试跑。可选工具缺失不影响 CPU 构建和测试，设备枚举结果与渲染测试分开记录。
 
+`graphics-shaders` 使用 `glslc` 编译示例 GLSL，并用 `spirv-val` 按 Vulkan 1.3 验证产物。若仅有 SPIRV-Tools，可通过 `graphics-spirv-smoke` 汇编并验证同类最小计算着色器。两种预设都可通过现有 `build` 和 `test` 调用，证据写入构建目录的 `shader-report.json`，其中包括编译工具版本、目标 Vulkan、产物文件名和 SHA-256。示例按单文件输入记录证据。包含多个源文件或需要渲染验收的项目，可以在自己的构建与测试目标中声明相应步骤。 [Shaderc 文档](https://github.com/google/shaderc/tree/main/glslc) · [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)
+
 ```sh
 python3 tools/workstation.py probe --profile make-gcc
 python3 tools/workstation.py build --profile make-gcc

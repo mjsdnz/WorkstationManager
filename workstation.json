@@ -31,6 +31,20 @@
         ["cmake", "--build", "{build_dir}"]
       ],
       "test": [["ctest", "--test-dir", "{build_dir}", "--output-on-failure", "--no-tests=error"]]
+    },
+    "graphics-shaders": {
+      "graphics": true,
+      "tools": ["python3", "glslc", "spirv-val"],
+      "required_paths": ["tools/shader_task.py", "examples/shaders/smoke.comp"],
+      "build": [["python3", "-B", "tools/shader_task.py", "build", "--source", "examples/shaders/smoke.comp", "--build-dir", "{build_dir}", "--compiler", "glslc", "--target-env", "vulkan1.3"]],
+      "test": [["python3", "-B", "tools/shader_task.py", "test", "--source", "examples/shaders/smoke.comp", "--build-dir", "{build_dir}", "--compiler", "glslc", "--target-env", "vulkan1.3"]]
+    },
+    "graphics-spirv-smoke": {
+      "graphics": true,
+      "tools": ["python3", "spirv-as", "spirv-val"],
+      "required_paths": ["tools/shader_task.py", "examples/shaders/smoke.spvasm"],
+      "build": [["python3", "-B", "tools/shader_task.py", "build", "--source", "examples/shaders/smoke.spvasm", "--build-dir", "{build_dir}", "--compiler", "spirv-as", "--target-env", "vulkan1.3"]],
+      "test": [["python3", "-B", "tools/shader_task.py", "test", "--source", "examples/shaders/smoke.spvasm", "--build-dir", "{build_dir}", "--compiler", "spirv-as", "--target-env", "vulkan1.3"]]
     }
   }
 }

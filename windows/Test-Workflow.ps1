@@ -30,6 +30,22 @@ foreach ($check in $checks) {
     if ($type.GetField('Manual', $instance).GetValue($plan)[0] -ne 'custom-tool') { throw 'Unknown tool should require manual handling.' }
 }
 
+$shaderTools = [Collections.Generic.Dictionary[string,bool]]::new()
+$shaderTools.Add('glslc', $false)
+$shaderTools.Add('spirv-as', $false)
+$shaderTools.Add('spirv-val', $false)
+$shaderChecks = @(
+    @{ Distro = 'arch'; Commands = @('sudo pacman -Syu --needed shaderc spirv-tools') }
+    @{ Distro = 'debian'; Commands = @('sudo apt-get update', 'sudo apt-get install glslc spirv-tools') }
+    @{ Distro = 'ubuntu'; Commands = @('sudo apt-get update', 'sudo apt-get install glslc spirv-tools') }
+    @{ Distro = 'fedora'; Commands = @('sudo dnf install glslc spirv-tools') }
+)
+foreach ($check in $shaderChecks) {
+    $plan = $type.GetMethod('From', $static).Invoke($null, [object[]]@($check.Distro, $shaderTools.PSObject.BaseObject))
+    $actual = $type.GetProperty('Command', $instance).GetValue($plan)
+    if ($actual -cne ($check.Commands -join [Environment]::NewLine)) { throw "Incorrect $($check.Distro) shader plan: $actual" }
+}
+
 $plan = New-TestPlan 'debian'
 Add-Type -TypeDefinition @'
 using System.Collections.Generic;
