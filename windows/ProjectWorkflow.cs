@@ -75,7 +75,10 @@ internal sealed class ProjectReport
     {
         switch (result.operation)
         {
-            case "probe": Probe = result; break;
+            case "probe":
+                Probe = result;
+                if (!result.Passed) Build = Test = null;
+                break;
             case "build": Build = result; Test = null; break;
             case "test": Test = result; break;
         }

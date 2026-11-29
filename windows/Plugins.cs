@@ -9,13 +9,14 @@ using System.Threading.Tasks;
 
 internal sealed class PluginEntry
 {
-    internal PluginEntry(string id, string name, string scope, string source, string package = null)
+    internal PluginEntry(string id, string name, string scope, string source, string package = null, params string[] commands)
     {
         Id = id;
         Name = name;
         Scope = scope;
         Source = source;
         Package = package;
+        Commands = commands;
     }
 
     internal string Id { get; }
@@ -23,6 +24,8 @@ internal sealed class PluginEntry
     internal string Scope { get; }
     internal string Source { get; }
     internal string Package { get; }
+    internal string[] Commands { get; }
+    internal bool IsWslTool => Commands.Length > 0;
     internal string Executable { get; set; }
     internal bool Checked { get; set; }
     internal bool Installed { get; set; }
@@ -97,7 +100,9 @@ internal static class PluginCatalog
             new PluginEntry("ollama-windows", "Ollama", "Windows", "https://docs.ollama.com/windows", "Ollama.Ollama"),
             new PluginEntry("ollama-wsl", "Ollama", "WSL", "https://docs.ollama.com/linux"),
             new PluginEntry("codex", "Codex MCP", "项目", "https://learn.chatgpt.com/docs/extend/mcp?surface=cli"),
-            new PluginEntry("vscode", "VS Code", "Windows / WSL", "https://code.visualstudio.com/download", "Microsoft.VisualStudioCode")
+            new PluginEntry("vscode", "VS Code", "Windows / WSL", "https://code.visualstudio.com/download", "Microsoft.VisualStudioCode"),
+            new PluginEntry("shaderc", "GLSL 编译器", "WSL", "https://github.com/google/shaderc/tree/main/glslc", null, "glslc"),
+            new PluginEntry("spirv-tools", "SPIR-V 工具", "WSL", "https://github.com/KhronosGroup/SPIRV-Tools", null, "spirv-as", "spirv-val")
         };
     }
 

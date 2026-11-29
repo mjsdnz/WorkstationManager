@@ -18,6 +18,7 @@
     <Reference Include="System.Web.Extensions" />
     <Compile Include="Wsl.cs" />
     <Compile Include="Manager.cs" />
+    <Compile Include="Dashboard.cs" />
     <Compile Include="ProjectWorkflow.cs" />
     <Compile Include="PackagePlan.cs" />
     <Compile Include="Plugins.cs" />

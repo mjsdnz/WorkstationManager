@@ -73,7 +73,9 @@ if ($runner.Calls.Count -ne 1 -or $results[0].status -ne 'command_failed' -or $r
 $pluginType = $assembly.GetType('PluginCatalog', $true)
 $catalog = $pluginType.GetMethod('Create', $static).Invoke($null, @())
 $ids = @($catalog | ForEach-Object { $_.GetType().GetProperty('Id', $instance).GetValue($_) })
-if (($ids -join ',') -ne 'ollama-windows,ollama-wsl,codex,vscode') { throw 'Plugin catalog is incomplete.' }
+if (($ids -join ',') -ne 'ollama-windows,ollama-wsl,codex,vscode,shaderc,spirv-tools') { throw 'Plugin catalog is incomplete.' }
+$shaderCommands = @($catalog | Select-Object -Last 2 | ForEach-Object { $_.GetType().GetProperty('Commands', $instance).GetValue($_) })
+if (($shaderCommands -join ',') -ne 'glslc,spirv-as,spirv-val') { throw 'Shader plugins must use fixed commands for detection.' }
 $preferencesType = $assembly.GetType('PluginPreferences', $true)
 $tempDirectory = Join-Path $root ('build\plugin-test-' + [Guid]::NewGuid().ToString('N'))
 $settings = Join-Path $tempDirectory 'plugins-v1.json'

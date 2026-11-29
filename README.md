@@ -54,4 +54,4 @@ default_tools_approval_mode = "writes"
 
 ## 开发方向
 
-桌面界面已接入项目就绪报告、适配计划预览与复检、本地 Ollama 检查和 JSON 报告导出。后续目标见 [路线图](ROADMAP.md)。公开发布和商业分发的许可证待权利人确定。
+Windows 桌面界面从 WSL 管理页启动。项目工作区可连续检查、构建和测试，缺少工具时可跳转到插件页确认安装计划。插件页也提供本地 Ollama 验收。使用方法见 [Windows 便携版说明](windows/README.md)，后续目标见 [路线图](ROADMAP.md)。公开发布和商业分发的许可证待权利人确定。

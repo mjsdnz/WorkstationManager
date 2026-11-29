@@ -2,17 +2,15 @@
 
 Windows 桌面应用，用于管理 WSL、接入项目工具链和准备本地 AI 环境。适用于支持 WSL 2 且带有 .NET Framework 4.7 或更新运行时的 Windows 10/11。日常使用复用系统的 `wsl.exe`。编译桌面应用需要 MSBuild 和 .NET Framework 4.7 目标包。
 
-## 安装和使用
+## 使用便携版
 
 1. 解压 `WorkstationManager-Windows.zip` 后启动 `WorkstationManager.exe`。ZIP 内的配置文件和 Python 辅助脚本需要与 EXE 放在同一目录。当前构建未签名。
-2. 可以直接使用。需要从开始菜单启动时，点「安装到本机」并确认。管理器会安装到当前用户的 `%LOCALAPPDATA%\ProjectFoundation\WorkstationManager`，并在开始菜单创建「开发工作站管理器」快捷方式。
-3. 启动后进入 WSL 管理面板，自动读取已安装的发行版列表。可刷新、打开终端、停止、设为默认、从官方目录安装其他发行版或更新 WSL。安装和更新使用 Windows 权限提示，首次安装可能需要重启和初始化 Linux 用户。
-4. 选中要使用的发行版，点击「检查 WSL 环境」，查看 WSL 版本、构建工具、WSLg、GPU 设备和 Ollama。每个发行版需分别检查。Arch、Ubuntu、Debian 和 Fedora 缺少基础工具时，确认后可从「补齐基础工具」使用其系统包管理器安装。新装发行版应先打开终端完成初次初始化。
-5. 通过 WSL 2 和 Python 3.11 检查后，打开「项目与 AI 适配」，选择可信项目和构建预设。用「检查项目」「构建」「测试」查看就绪状态和证据。只有选定项目和预设的真实构建、测试通过后，报告才显示项目已就绪。切换项目、发行版或预设会重新开始验收。
-6. 「适配计划」会列出检测到的工具、缺少的软件包和需手动处理的项。在 Arch、Debian、Ubuntu 和 Fedora 上，应用已预览的工具计划前会显示命令并征求确认。每一步独立记录退出码，步骤失败后余下步骤标记为跳过，管理器会重新检查待处理的项。Git 子模块等项目文件需按相应项目说明补齐。
-7. 「插件管理」统一检测和启用可选组件，包括 Windows Ollama、WSL Ollama、Codex MCP 和 VS Code。Windows Ollama 和 VS Code 可在确认后通过 WinGet 安装，也可打开厂商来源。检测 Windows 插件无需先完成 WSL 检查。WSL Ollama 的使用以及 Codex 接入和 VS Code 打开项目使用所选发行版的检查结果。
-8. 「检查本地 AI」分别报告 WSL CUDA 设备和 Ollama 状态。已加载本地模型时发送固定测试提示词，记录首个输出耗时、上下文长度和显存占用。启用两个 Ollama 后端时，优先查看所选 WSL 中可用的模型，必要时检查 Windows 主机的本地服务。参阅 [Ollama 生成接口](https://docs.ollama.com/api/generate) 和 [运行模型列表](https://docs.ollama.com/api/ps)。
-9. 「导出报告」保存当前项目与发行版的状态、退出码和包计划回执。本地模型验收的后端、模型标识及可用性能数据也会写入报告。详细日志留在界面中，导出文件使用项目名称和预设标识。
+2. 启动后进入「WSL 管理」，读取已安装的发行版列表。选中目标后点「检查 WSL 环境」，查看版本、基础工具、WSLg 和 GPU 摘要。详细输出可在右上角「操作日志」展开。新发行版可在此安装，安装完成后先打开终端初始化 Linux 用户，再执行检查。
+3. 通过 WSL 2 和 Python 3.11 检查后，进入「项目工作区」并选择可信项目与构建预设。点击「构建并测试」会依次检查依赖、构建、测试。也可以分别运行其中一步。切换项目、发行版或预设会重新开始验收。
+4. 缺少项目工具时，点「处理依赖」进入「插件与 AI」的当前项目筛选。安装前会显示目标发行版及完整命令，由你确认后执行。Arch、Debian、Ubuntu 和 Fedora 使用各自的包管理器，完成后复检并记录退出码。第三方工具和 Git 子模块等项目文件按页面提示与项目说明处理。
+5. 「插件与 AI」统一检测 GLSL 编译器、SPIR-V 工具、Windows Ollama、WSL Ollama、Codex MCP 和 VS Code。Windows Ollama 和 VS Code 可在确认后通过 WinGet 安装。WSL 工具按当前发行版检测，已安装的命令直接复用。页面提供官方来源，WSL Ollama、Codex MCP 和 VS Code 项目接入使用所选发行版的检查结果。
+6. 「验收本地 AI」报告 WSL CUDA 设备和 Ollama 状态。已加载本地模型时发送固定测试提示词，记录首个输出耗时、上下文长度和显存占用。启用两个 Ollama 后端时，优先查看所选 WSL 中可用的模型，必要时检查 Windows 主机的本地服务。参阅 [Ollama 生成接口](https://docs.ollama.com/api/generate) 和 [运行模型列表](https://docs.ollama.com/api/ps)。
+7. 项目页的「导出报告」保存当前项目与发行版的状态、退出码和包计划回执。本地模型验收的后端、模型标识及可用性能数据也会写入报告。
 
 插件启停偏好保存在当前用户的 `%LOCALAPPDATA%\WorkstationManager\plugins-v1.json`。偏好控制管理器的使用入口。选中 Windows Ollama 后可通过「启动服务」启动，仅监听回环地址。「停止服务」针对本次由管理器启动的 Windows 进程。WSL Ollama 使用所选发行版的终端启动。Codex 的已有注册会复用，新增注册由界面确认。
 

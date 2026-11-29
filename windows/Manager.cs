@@ -1,10 +1,9 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -14,7 +13,7 @@ internal static class Workstation
 {
     internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
     internal const string Inventory = "if test -r /etc/os-release; then . /etc/os-release; printf 'distro=%s\\n' \"$ID\"; fi; " +
-        "uname -r; for tool in python3 git make g++ clang++ cmake gdb vulkaninfo ollama; do " +
+        "uname -r; for tool in python3 git make g++ clang++ cmake gdb vulkaninfo ollama \"$@\"; do " +
         "if command -v \"$tool\" >/dev/null 2>&1; then printf '%s available\\n' \"$tool\"; " +
         "else printf '%s missing\\n' \"$tool\"; fi; done; " +
         "if test -e /dev/dxg; then echo 'GPU device: available'; else echo 'GPU device: absent'; fi; " +
@@ -52,31 +51,9 @@ internal static class Workstation
         return make.Length == 0 ? available.ToArray() : make;
     }
 
-    internal static void Install(string source, string directory, string programs, string workspace)
-    {
-        var files = new[] { "WorkstationManager.exe", "WorkstationManager.exe.config", "register_codex.py" };
-        foreach (var file in files)
-            if (!File.Exists(Path.Combine(source, file))) throw new FileNotFoundException("安装包缺少 " + file);
-        Directory.CreateDirectory(directory);
-        foreach (var file in files)
-        {
-            var from = Path.Combine(source, file);
-            var to = Path.Combine(directory, file);
-            if (!from.Equals(to, StringComparison.OrdinalIgnoreCase)) File.Copy(from, to, true);
-        }
-        Directory.CreateDirectory(programs);
-        var shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
-        var link = shell.GetType().InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell,
-            new object[] { Path.Combine(programs, "开发工作站管理器.lnk") });
-        var linkType = link.GetType();
-        linkType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link, new object[] { Path.Combine(directory, "WorkstationManager.exe") });
-        linkType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link,
-            new object[] { Directory.Exists(workspace) ? Path.GetFullPath(workspace) : directory });
-        linkType.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
-    }
 }
 
-internal sealed class Manager : Form
+internal sealed partial class Manager : Form
 {
     private sealed class EnvironmentCheck
     {
@@ -85,6 +62,7 @@ internal sealed class Manager : Form
         public bool PythonReady;
         public bool OllamaReady;
         public bool BasicToolsReady;
+        public string Summary;
     }
 
     private static readonly string AppDirectory = Path.GetDirectoryName(typeof(Manager).Assembly.Location);
@@ -93,7 +71,6 @@ internal sealed class Manager : Form
     private readonly TextBox output = new TextBox();
     private readonly Label status = new Label();
     private readonly Label checkStatus = new Label();
-    private readonly TabControl stages = new TabControl();
     private readonly ComboBox profiles = new ComboBox();
     private readonly ListView readiness = new ListView();
     private readonly Label projectState = new Label();
@@ -109,6 +86,7 @@ internal sealed class Manager : Form
     private Button sourcePlugin;
     private Button stopPlugin;
     private Button modelsPlugin;
+    private readonly Dictionary<string, bool> wslPluginTools = new Dictionary<string, bool>(StringComparer.Ordinal);
     private ProjectReport report = new ProjectReport();
     private PackagePlan packagePlan;
     private readonly Dictionary<string, EnvironmentCheck> checks = new Dictionary<string, EnvironmentCheck>(StringComparer.OrdinalIgnoreCase);
@@ -116,203 +94,29 @@ internal sealed class Manager : Form
     private Button probeButton;
     private Button buildButton;
     private Button testButton;
-    private Button planButton;
     private Button applyButton;
     private Button localAiButton;
     private Button exportButton;
     private bool busy;
+    private bool refreshingDistros;
+    private bool renderingPlugins;
     private readonly List<Button> actions = new List<Button>();
 
     internal Manager()
     {
-        Text = "开发工作站管理器";
-        Font = new Font("Microsoft YaHei UI", 10);
-        StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(960, 690);
-        ClientSize = new Size(1080, 720);
-        BackColor = Color.FromArgb(241, 245, 249);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, Padding = new Padding(18) };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-        var header = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(17, 29, 49), Padding = new Padding(18, 10, 12, 6) };
-        var subtitle = new Label { Text = "WSL 环境管理  ·  项目工具链  ·  本地 AI 接入", Dock = DockStyle.Fill,
-            ForeColor = Color.FromArgb(191, 209, 235), TextAlign = ContentAlignment.TopLeft };
-        var title = new Label { Text = "开发工作站", Dock = DockStyle.Top, Height = 42,
-            Font = new Font(Font.FontFamily, 20, FontStyle.Bold), ForeColor = Color.White };
-        header.Controls.Add(subtitle);
-        header.Controls.Add(title);
-        layout.Controls.Add(header, 0, 0);
-
-        var body = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, Padding = new Padding(0, 10, 0, 0) };
-        body.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 365));
-        body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.Controls.Add(body, 0, 1);
-        body.Controls.Add(DistroPanel(), 0, 0);
-        body.Controls.Add(WorkspacePanel(), 1, 0);
-        status.Text = "就绪";
-        status.Dock = DockStyle.Fill;
-        status.TextAlign = ContentAlignment.MiddleLeft;
-        status.ForeColor = Color.FromArgb(51, 65, 85);
-        layout.Controls.Add(status, 0, 2);
-        Controls.Add(layout);
+        CreateDashboard();
         workspace.Text = FindProject();
         LoadProfiles();
         workspace.TextChanged += (_, __) => { LoadProfiles(); ResetReport(); };
         profiles.SelectedIndexChanged += (_, __) => ResetReport();
-        distros.SelectedIndexChanged += (_, __) => { Plugin("ollama-wsl").Checked = false; ResetReport(); RenderPlugins(); };
-        RenderPlugins();
-        UpdateStage();
-        Shown += async (_, __) => await Run("读取发行版", RefreshList);
-    }
-
-    private Control DistroPanel()
-    {
-        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, BackColor = Color.White, Padding = new Padding(12) };
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 105));
-        panel.Controls.Add(Heading("WSL 发行版"), 0, 0);
-        distros.Dock = DockStyle.Fill;
-        distros.View = View.Details;
-        distros.MultiSelect = false;
-        distros.HideSelection = false;
-        distros.FullRowSelect = true;
-        distros.Columns.Add("名称", 149);
-        distros.Columns.Add("状态", 82);
-        distros.Columns.Add("版本", 55);
-        panel.Controls.Add(distros, 0, 1);
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 0) };
-        Add(bar, "刷新", "读取发行版", RefreshList);
-        Add(bar, "打开终端", "打开终端", () => OpenTerminal(false));
-        Add(bar, "停止", "停止发行版", StopDistro);
-        Add(bar, "设为默认", "更新默认发行版", SetDefault);
-        Add(bar, "安装发行版", "安装 WSL", Install);
-        Add(bar, "更新 WSL", "更新 WSL", UpdateWsl);
-        panel.Controls.Add(bar, 0, 2);
-        return panel;
-    }
-
-    private Control WorkspacePanel()
-    {
-        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, BackColor = Color.White, Padding = new Padding(12) };
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 175));
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        stages.Dock = DockStyle.Fill;
-        var initial = new TabPage("初始环境检查") { BackColor = Color.White };
-        var adaptPage = new TabPage("项目与 AI 适配") { BackColor = Color.White };
-        var pluginPage = new TabPage("插件管理") { BackColor = Color.White };
-        stages.TabPages.Add(initial);
-        stages.TabPages.Add(adaptPage);
-        stages.TabPages.Add(pluginPage);
-        stages.Selecting += (_, e) =>
+        distros.SelectedIndexChanged += (_, __) =>
         {
-            if (e.TabPage == adaptPage && !CanAdapt()) e.Cancel = true;
+            if (refreshingDistros) return;
+            ResetWslPlugins();
+            ResetReport();
         };
-        stages.SelectedIndexChanged += (_, __) =>
-            panel.RowStyles[0].Height = stages.SelectedTab == adaptPage ? 405 : stages.SelectedTab == pluginPage ? 325 : 175;
-        pluginPage.Controls.Add(PluginPanel());
-        var setup = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Padding = new Padding(10) };
-        setup.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
-        setup.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        checkStatus.Dock = DockStyle.Fill;
-        checkStatus.ForeColor = Color.FromArgb(24, 41, 66);
-        checkStatus.TextAlign = ContentAlignment.MiddleLeft;
-        setup.Controls.Add(checkStatus, 0, 0);
-        var setupActions = new FlowLayoutPanel { Dock = DockStyle.Fill };
-        Add(setupActions, "检查 WSL 环境", "检查初始环境", CheckEnvironment);
-        toolsButton = Add(setupActions, "补齐基础工具", "安装基础工具", InstallTools);
-        Add(setupActions, "安装到本机", "安装管理器", InstallManager);
-        setup.Controls.Add(setupActions, 0, 1);
-        initial.Controls.Add(setup);
-
-        var projectPanel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 5, Padding = new Padding(10) };
-        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        projectPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
-        projectPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        projectState.Dock = DockStyle.Fill;
-        projectState.TextAlign = ContentAlignment.MiddleLeft;
-        projectPanel.Controls.Add(projectState, 0, 0);
-        var picker = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
-        picker.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        picker.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 105));
-        workspace.Dock = DockStyle.Fill;
-        workspace.AccessibleName = "项目工作区路径";
-        picker.Controls.Add(workspace, 0, 0);
-        Add(picker, "选择项目…", "选择项目", PickProject);
-        projectPanel.Controls.Add(picker, 0, 1);
-        var profileBar = new FlowLayoutPanel { Dock = DockStyle.Fill };
-        profileBar.Controls.Add(new Label { Text = "构建预设", AutoSize = true, Margin = new Padding(3, 7, 3, 0) });
-        profiles.DropDownStyle = ComboBoxStyle.DropDownList;
-        profiles.Width = 210;
-        profiles.AccessibleName = "构建预设";
-        profileBar.Controls.Add(profiles);
-        projectPanel.Controls.Add(profileBar, 0, 2);
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 3, 0, 0) };
-        probeButton = Add(bar, "检查项目", "检查项目环境", () => RunProject("probe"));
-        buildButton = Add(bar, "构建", "构建项目", () => RunProject("build"));
-        testButton = Add(bar, "测试", "测试项目", () => RunProject("test"));
-        planButton = Add(bar, "适配计划", "生成适配计划", PreviewPlan);
-        applyButton = Add(bar, "应用工具计划", "应用工具适配", ApplyPlan);
-        localAiButton = Add(bar, "检查本地 AI", "验证本地 AI", CheckLocalAi);
-        exportButton = Add(bar, "导出报告", "导出项目就绪报告", ExportReport);
-        projectPanel.Controls.Add(bar, 0, 3);
-        readiness.Dock = DockStyle.Fill;
-        readiness.View = View.Details;
-        readiness.FullRowSelect = true;
-        readiness.AccessibleName = "项目就绪报告";
-        readiness.Columns.Add("检查项", 105);
-        readiness.Columns.Add("状态", 100);
-        readiness.Columns.Add("证据", 400);
-        projectPanel.Controls.Add(readiness, 0, 4);
-        adaptPage.Controls.Add(projectPanel);
-        panel.Controls.Add(stages, 0, 0);
-        panel.Controls.Add(Heading("操作结果"), 0, 1);
-        output.Dock = DockStyle.Fill;
-        output.Multiline = true;
-        output.ReadOnly = true;
-        output.ScrollBars = ScrollBars.Vertical;
-        output.Font = new Font("Consolas", 10);
-        output.BackColor = Color.FromArgb(248, 250, 252);
-        output.AccessibleName = "操作结果";
-        panel.Controls.Add(output, 0, 2);
-        return panel;
-    }
-
-    private Control PluginPanel()
-    {
-        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10), RowCount = 3 };
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
-        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
-        pluginHint.Dock = DockStyle.Fill;
-        pluginHint.TextAlign = ContentAlignment.MiddleLeft;
-        panel.Controls.Add(pluginHint, 0, 0);
-        pluginList.Dock = DockStyle.Fill;
-        pluginList.View = View.Details;
-        pluginList.FullRowSelect = true;
-        pluginList.MultiSelect = false;
-        pluginList.HideSelection = false;
-        pluginList.AccessibleName = "可选插件";
-        pluginList.Columns.Add("插件", 140);
-        pluginList.Columns.Add("环境", 132);
-        pluginList.Columns.Add("检测状态", 145);
-        pluginList.Columns.Add("偏好", 80);
-        pluginList.SelectedIndexChanged += (_, __) => UpdatePluginActions();
-        panel.Controls.Add(pluginList, 0, 1);
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 4, 0, 0) };
-        Add(actions, "检测插件", "检测可选插件", RefreshPlugins);
-        usePlugin = Add(actions, "使用", "使用插件", UsePlugin);
-        stopPlugin = Add(actions, "停止服务", "停止本次启动的 Ollama", StopPlugin);
-        modelsPlugin = Add(actions, "模型…", "查看 Ollama 本地模型", ShowOllamaModels);
-        togglePlugin = Add(actions, "停用", "修改插件偏好", TogglePlugin);
-        installPlugin = Add(actions, "WinGet 安装", "安装可选插件", InstallPlugin);
-        sourcePlugin = Add(actions, "官方来源", "打开官方来源", OpenPluginSource);
-        panel.Controls.Add(actions, 0, 2);
-        return panel;
+        ResetReport();
+        Shown += async (_, __) => await Run("读取发行版", RefreshList);
     }
 
     private PluginEntry SelectedPlugin() => pluginList.SelectedItems.Count == 0 ? null : (PluginEntry)pluginList.SelectedItems[0].Tag;
@@ -322,46 +126,126 @@ internal sealed class Manager : Form
     {
         var selected = SelectedPlugin()?.Id;
         var distro = distros.SelectedItems.Count == 0 ? "未选发行版" : Current().Name;
-        pluginHint.Text = "可选能力 · 检测主机和所选 WSL。停用偏好仅影响本管理器。";
+        var projectOnly = pluginFilter.SelectedIndex == 1;
+        var projectTools = report.Probe?.tools;
+        ListViewItem selectedRow = null;
+        pluginHint.Text = projectOnly
+            ? projectTools?.Count > 0 ? "按当前构建预设显示匹配的插件。其他工具可通过下方的软件包计划处理。"
+                : "请先在项目工作区运行检查，查看预设所需的依赖。"
+            : "选择插件查看安装、使用或官方来源。";
         pluginList.BeginUpdate();
+        renderingPlugins = true;
         try
         {
             pluginList.Items.Clear();
             foreach (var plugin in plugins)
             {
+                if (projectOnly && (projectTools == null || !plugin.Commands.Any(projectTools.ContainsKey))) continue;
                 var state = plugin.Id == "codex" && plugin.Installed && (report.Codex == "registered" || report.Codex == "already_registered")
-                    ? "项目已接入" : plugin.State;
+                    ? "项目已接入" : plugin.IsWslTool && plugin.Checked && plugin.Commands.Any(name => wslPluginTools[name]) && !plugin.Installed
+                    ? "部分工具缺失" : plugin.State;
                 if (plugin.Checked && plugin.ServiceVersion != null) state += " · " + plugin.ServiceVersion;
-                var scope = plugin.Id == "ollama-wsl" ? distro : plugin.Scope;
-                var row = new ListViewItem(new[] { plugin.Name, scope, state, pluginPreferences.Enabled(plugin.Id) ? "启用" : "停用" }) { Tag = plugin };
+                var scope = plugin.Id == "ollama-wsl" || plugin.IsWslTool ? distro : plugin.Scope;
+                var label = plugin.IsWslTool ? plugin.Commands.Any(tool => projectTools?.ContainsKey(tool) == true)
+                    ? "当前预设依赖" : "项目工具" : pluginPreferences.Enabled(plugin.Id) ? "已启用" : "已停用";
+                var row = new ListViewItem(new[] { plugin.Name, scope, state, label }) { Tag = plugin };
+                row.ToolTipText = plugin.Name + " · " + scope + " · " + state;
                 pluginList.Items.Add(row);
-                if (plugin.Id == selected) row.Selected = true;
+                if (plugin.Id == selected) selectedRow = row;
             }
-            if (pluginList.SelectedItems.Count == 0) pluginList.Items[0].Selected = true;
+            if (selectedRow == null && pluginList.Items.Count > 0)
+            {
+                selectedRow = pluginList.Items.Cast<ListViewItem>().FirstOrDefault(row =>
+                    projectOnly && ((PluginEntry)row.Tag).Commands.Any(tool => projectTools.TryGetValue(tool, out var found) && !found));
+                if (selectedRow == null) selectedRow = pluginList.Items[0];
+            }
+            if (selectedRow != null) selectedRow.Focused = selectedRow.Selected = true;
         }
-        finally { pluginList.EndUpdate(); }
-        UpdatePluginActions();
+        finally
+        {
+            pluginList.EndUpdate();
+            renderingPlugins = false;
+        }
+        UpdatePluginActions((PluginEntry)selectedRow?.Tag);
+    }
+
+    private void ResetWslPlugins()
+    {
+        wslPluginTools.Clear();
+        foreach (var plugin in plugins.Where(item => item.Id == "ollama-wsl" || item.IsWslTool))
+        {
+            plugin.Checked = plugin.Installed = false;
+            plugin.ServiceVersion = null;
+        }
+    }
+
+    private void UpdateWslToolPlugins(Dictionary<string, bool> tools)
+    {
+        if (tools == null) return;
+        foreach (var plugin in plugins.Where(item => item.IsWslTool))
+        {
+            foreach (var name in plugin.Commands)
+                if (tools.TryGetValue(name, out var found)) wslPluginTools[name] = found;
+            plugin.Checked = plugin.Commands.All(wslPluginTools.ContainsKey);
+            plugin.Installed = plugin.Checked && plugin.Commands.All(name => wslPluginTools[name]);
+        }
+    }
+
+    private async Task DetectWslToolPlugins(string distro)
+    {
+        var names = plugins.SelectMany(plugin => plugin.Commands).ToArray();
+        const string scan = "for tool do if command -v \"$tool\" >/dev/null 2>&1; then printf '%s\\n' \"$tool\"; fi; done";
+        var detected = (await Wsl.InDistroWithTimeout(distro, 8,
+            new[] { "sh", "-c", scan, "check-tools" }.Concat(names).ToArray())).RequireSuccess();
+        var present = new HashSet<string>(detected.Split('\n').Select(line => line.Trim()), StringComparer.Ordinal);
+        UpdateWslToolPlugins(names.ToDictionary(name => name, present.Contains, StringComparer.Ordinal));
     }
 
     private static bool IsActive(Process process) => process != null && !process.HasExited;
 
-    private void UpdatePluginActions()
+    private void UpdatePluginActions(PluginEntry selection = null)
     {
-        if (usePlugin == null) return;
-        var plugin = SelectedPlugin();
-        var enabled = plugin != null && pluginPreferences.Enabled(plugin.Id);
+        if (usePlugin == null || renderingPlugins) return;
+        var plugin = selection ?? SelectedPlugin();
         var id = plugin?.Id;
-        usePlugin.Text = id == "codex" ? "接入项目" : id == "vscode" ? "打开项目" :
-            id == "ollama-windows" || id == "ollama-wsl" ? (plugin.ServiceVersion == null ? "启动服务" : "检查服务") : "使用";
+        var tool = plugin?.IsWslTool == true;
+        var enabled = plugin != null && (tool || pluginPreferences.Enabled(plugin.Id));
+        var service = id == "ollama-windows" || id == "ollama-wsl";
+        var distro = distros.SelectedItems.Count == 0 ? null : Current();
+        var check = distro == null ? null : Verified(distro);
+        var plan = tool && plugin.Checked ? PackagePlan.From(check?.DistroId,
+            plugin.Commands.ToDictionary(name => name, name => wslPluginTools[name], StringComparer.Ordinal)) : null;
+
+        usePlugin.Text = id == "codex" ? "接入项目…" : id == "vscode" ? "打开项目…" :
+            service ? (plugin.ServiceVersion == null ? "启动服务" : "检查服务") : "使用";
+        usePlugin.Visible = plugin != null && !tool && enabled && (plugin.Installed || plugin.ServiceVersion != null);
+        usePlugin.Enabled = !busy && (id == "ollama-windows" || CanAdapt() && (service || profiles.SelectedItem != null));
         togglePlugin.Text = enabled ? "停用" : "启用";
-        togglePlugin.Enabled = !busy && plugin != null;
-        sourcePlugin.Enabled = !busy && plugin != null;
-        installPlugin.Enabled = !busy && enabled && plugin?.Package != null && plugin.Checked && !plugin.Installed && plugin.ServiceVersion == null;
-        usePlugin.Enabled = !busy && enabled && (plugin?.Installed == true || plugin?.ServiceVersion != null) &&
-            (plugin.Id == "ollama-windows" || CanAdapt());
-        stopPlugin.Enabled = !busy && plugin?.Id == "ollama-windows" && IsActive(ownedOllama);
-        modelsPlugin.Enabled = !busy && enabled && plugin?.ServiceVersion != null &&
-            (plugin.Id == "ollama-windows" || plugin.Id == "ollama-wsl" && CanAdapt());
+        togglePlugin.Visible = plugin != null && !tool;
+        togglePlugin.Enabled = !busy;
+        sourcePlugin.Visible = plugin != null;
+        sourcePlugin.Enabled = !busy;
+        var matchesBatch = pluginFilter.SelectedIndex == 1 && plan?.Command != null && plan.Command == packagePlan?.Command;
+        installPlugin.Visible = enabled && (tool ? plan?.Command != null && !matchesBatch : plugin?.Package != null && plugin.Checked && !plugin.Installed && plugin.ServiceVersion == null);
+        installPlugin.Enabled = !busy;
+        stopPlugin.Visible = id == "ollama-windows" && IsActive(ownedOllama);
+        stopPlugin.Enabled = !busy;
+        modelsPlugin.Visible = service && enabled && plugin.ServiceVersion != null;
+        modelsPlugin.Enabled = !busy && (id == "ollama-windows" || CanAdapt());
+        applyButton.Visible = pluginFilter.SelectedIndex == 1 && packagePlan?.Command != null;
+        applyButton.Enabled = !busy && CanAdapt() && packagePlan?.Command != null;
+        applyButton.Text = packagePlan?.Install.Length == 1 ? "安装 " + packagePlan.Install[0] + "…" : "安装当前项目缺少的软件包…";
+        if (plugin == null) pluginDetails.Text = pluginList.Items.Count > 0 ? "请选择插件查看详情。" :
+            pluginFilter.SelectedIndex == 1 && packagePlan?.Manual.Length > 0 ? "需要手动处理：" + string.Join("、", packagePlan.Manual) :
+            pluginFilter.SelectedIndex == 1 && packagePlan?.Command != null ? "当前预设可通过下方的软件包计划补齐依赖。" : "此筛选下没有插件。";
+        else if (tool)
+        {
+            pluginDetails.Text = check == null ? "先检查所选 WSL，再检测或安装此工具。" :
+                !plugin.Checked ? "待检测命令：" + string.Join("、", plugin.Commands) :
+                plugin.Installed ? "已在 WSL PATH 找到：" + string.Join("、", plugin.Commands) :
+                plan?.Install.Length > 0 ? "可安装：" + string.Join("、", plan.Install) : "请按官方来源补齐所缺工具。";
+        }
+        else pluginDetails.Text = plugin.Name + " · " + plugin.State + (enabled ? "" : " · 已在管理器停用");
     }
 
     private async Task RefreshPlugins()
@@ -384,6 +268,19 @@ internal sealed class Manager : Form
         linux.Checked = false;
         linux.Installed = false;
         linux.ServiceVersion = null;
+        if (distros.SelectedItems.Count > 0 && Verified(Current()) != null)
+        {
+            try { await DetectWslToolPlugins(Current().Name); }
+            catch (Exception error)
+            {
+                foreach (var plugin in plugins.Where(item => item.IsWslTool))
+                {
+                    foreach (var name in plugin.Commands) wslPluginTools.Remove(name);
+                    plugin.Checked = plugin.Installed = false;
+                }
+                Log("WSL 工具检测未完成 · " + error.Message);
+            }
+        }
         if (distros.SelectedItems.Count > 0 && CanAdapt())
         {
             var distro = Current().Name;
@@ -491,7 +388,13 @@ internal sealed class Manager : Form
     private async Task InstallPlugin()
     {
         var plugin = SelectedPlugin();
-        if (plugin?.Package == null || plugin.Installed || !pluginPreferences.Enabled(plugin.Id)) return;
+        if (plugin == null) return;
+        if (plugin.IsWslTool)
+        {
+            await InstallWslPlugin(plugin);
+            return;
+        }
+        if (plugin.Package == null || plugin.Installed || !pluginPreferences.Enabled(plugin.Id)) return;
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var winget = PluginCatalog.WindowsExecutable("winget.exe", Path.Combine(local, "Microsoft", "WindowsApps", "winget.exe"));
         if (winget == null) { Log("WinGet 不可用。可使用「官方来源」。"); return; }
@@ -504,6 +407,29 @@ internal sealed class Manager : Form
             Log("WinGet · 退出码 " + process.ExitCode);
         }
         await RefreshPlugins();
+    }
+
+    private async Task InstallWslPlugin(PluginEntry plugin)
+    {
+        var distro = Current();
+        var check = Verified(distro);
+        if (check == null) throw new InvalidOperationException("请先检查所选 WSL。");
+        await DetectWslToolPlugins(distro.Name);
+        var plan = PackagePlan.From(check.DistroId,
+            plugin.Commands.ToDictionary(name => name, name => wslPluginTools[name], StringComparer.Ordinal));
+        RenderPlugins();
+        if (plan.Command == null) return;
+        if (!Confirm("在 " + distro.Name + " 中安装 " + plugin.Name + "？\n\n" + plan.Command)) return;
+        var affectsProject = CanAdapt() && report.Probe?.tools != null && plugin.Commands.Any(report.Probe.tools.ContainsKey);
+        await ExecutePackagePlan(distro.Name, plan, affectsProject);
+        await DetectWslToolPlugins(distro.Name);
+        if (affectsProject && profiles.SelectedItem is string profile)
+        {
+            var linuxPath = await Wsl.LinuxPath(distro.Name, ProjectPath());
+            await RefreshPlan(distro.Name, linuxPath, profile);
+            report.PendingPackages = packagePlan?.Install;
+        }
+        RenderPlugins();
     }
 
     private Task OpenPluginSource()
@@ -519,9 +445,10 @@ internal sealed class Manager : Form
             ForeColor = Color.FromArgb(24, 41, 66), TextAlign = ContentAlignment.MiddleLeft };
     }
 
-    private Button Add(Control parent, string text, string description, Func<Task> action)
+    private Button Add(Control parent, string text, string description, Func<Task> action, bool primary = false)
     {
-        var button = new Button { Text = text, AutoSize = true, MinimumSize = new Size(76, 34), Margin = new Padding(3) };
+        var button = new Button { Text = text };
+        StyleButton(button, primary);
         button.Click += async (_, __) => await Run(description, action);
         actions.Add(button);
         parent.Controls.Add(button);
@@ -532,15 +459,15 @@ internal sealed class Manager : Form
     {
         if (busy) return;
         busy = true;
-        distros.Enabled = workspace.Enabled = profiles.Enabled = false;
+        distros.Enabled = workspace.Enabled = profiles.Enabled = pluginList.Enabled = pluginFilter.Enabled = false;
         foreach (var button in actions) button.Enabled = false;
         status.Text = description + "…";
-        try { await action(); status.Text = "就绪"; }
-        catch (Exception error) { Log(error.Message); status.Text = description + "未完成"; }
+        try { await action(); status.Text = description + "结束"; }
+        catch (Exception error) { Log(error.Message); status.Text = description + "未完成"; ShowLog(true); }
         finally
         {
             busy = false;
-            distros.Enabled = workspace.Enabled = profiles.Enabled = true;
+            distros.Enabled = workspace.Enabled = profiles.Enabled = pluginList.Enabled = pluginFilter.Enabled = true;
             foreach (var button in actions) button.Enabled = true;
             UpdateStage();
         }
@@ -573,12 +500,19 @@ internal sealed class Manager : Form
         report = new ProjectReport();
         packagePlan = null;
         UpdateStage();
+        RenderPlugins();
     }
 
     private void RenderReport()
     {
-        var distro = distros.SelectedItems.Count == 0 ? "未选择发行版" : Current().Name;
-        projectState.Text = distro + "  ·  " + (profiles.SelectedItem ?? "未选择预设") + "  ·  " + (report.Ready ? "项目已就绪" : "项目待验收");
+        projectState.Text = !CanAdapt() ? "请先在「WSL 管理」完成 WSL 2 和 Python 检查。" :
+            profiles.SelectedItem == null ? "请选择包含 workstation.json 的项目目录与构建预设。" :
+            report.Ready ? "项目已就绪 · 构建和测试均已通过" : "项目待验收";
+        var missing = report.Probe?.tools?.Where(tool => !tool.Value).Select(tool => tool.Key).ToArray();
+        dependencyState.Text = missing?.Length > 0 ? "缺少工具：" + string.Join("、", missing) :
+            report.Probe == null ? "选择「构建并测试」可依次运行检查、构建和测试。" :
+            report.Probe.Passed ? "项目所需工具已就绪。" : "项目检查未通过，请查看下方结果和操作日志。";
+        if (packagePlan?.Manual.Length > 0) dependencyState.Text += "  ·  需手动处理：" + string.Join("、", packagePlan.Manual);
         readiness.BeginUpdate();
         try
         {
@@ -601,7 +535,6 @@ internal sealed class Manager : Form
             }
         }
         finally { readiness.EndUpdate(); }
-        if (readiness.ClientSize.Width > 220) readiness.Columns[2].Width = readiness.ClientSize.Width - 220;
     }
 
     private void AddVulkanRow(string name, VulkanProbe result)
@@ -620,7 +553,9 @@ internal sealed class Manager : Form
             if (!string.IsNullOrWhiteSpace(result.message)) evidence += " · " + result.message.Replace('\n', ' ');
             else if (result.operation == "probe" && result.tools != null) evidence += " · " + string.Join(", ", result.tools.Keys);
         }
-        readiness.Items.Add(new ListViewItem(new[] { name, ProjectWorkflow.DescribeStatus(result), evidence }));
+        var row = new ListViewItem(new[] { name, ProjectWorkflow.DescribeStatus(result), evidence }) { ToolTipText = evidence };
+        if (result != null) row.ForeColor = result.Passed ? Color.FromArgb(15, 103, 71) : Color.FromArgb(144, 67, 14);
+        readiness.Items.Add(row);
     }
 
     private static string LocalAiScript()
@@ -679,57 +614,66 @@ internal sealed class Manager : Form
             if (info.TryGetValue(item, out var metric)) Log(item + " · " + metric);
     }
 
+    private Task BuildAndTest() => RunProject("all");
+
     private async Task RunProject(string operation)
     {
         var distro = Current();
         var path = ProjectPath();
         if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
-        var current = report;
         output.Clear();
         var linuxPath = await Wsl.LinuxPath(distro.Name, path);
         Log(distro.Name + " · " + linuxPath + " · " + profile);
 
-        if (operation != "probe" && current.Probe?.Passed != true)
+        if (operation == "probe" || operation == "all" || report.Probe?.Passed != true)
         {
-            await RecordProjectOperation(current, distro.Name, linuxPath, profile, "probe");
-            if (current.Probe?.Passed != true) return;
+            await RefreshPlan(distro.Name, linuxPath, profile);
+            if (operation == "probe")
+            {
+                try { report.Codex = await CheckCodex(distro.Name, path, linuxPath, false); }
+                catch (Exception error) { report.Codex = "check_failed"; Log(error.Message); }
+                RenderReport();
+                return;
+            }
+            if (report.Probe?.Passed != true)
+            {
+                if (report.Probe?.status != "dependency_missing") ShowLog(true);
+                return;
+            }
         }
-        await RecordProjectOperation(current, distro.Name, linuxPath, profile, operation);
-        if (operation == "probe")
+
+        if (operation == "all")
         {
-            packagePlan = null;
-            try { current.Codex = await CheckCodex(distro.Name, path, linuxPath, false); }
-            catch (Exception error) { current.Codex = "check_failed"; Log(error.Message); }
-            RenderReport();
+            await RecordProjectOperation(report, distro.Name, linuxPath, profile, "build");
+            if (report.Build?.Passed == true) await RecordProjectOperation(report, distro.Name, linuxPath, profile, "test");
+            if (!report.Ready) ShowLog(true);
         }
-    }
-
-    private async Task RefreshPlan(string distro, string path, string profile)
-    {
-        packagePlan = null;
-        var linux = await Wsl.LinuxPath(distro, path);
-        await RecordProjectOperation(report, distro, linux, profile, "probe");
-        if (report.Probe.tools == null || report.Probe.tools.Count == 0) return;
-        packagePlan = PackagePlan.From(Verified(Current())?.DistroId, report.Probe.tools);
-    }
-
-    private async Task PreviewPlan()
-    {
-        var distro = Current().Name;
-        var path = ProjectPath();
-        if (!(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请选择构建预设。");
-        output.Clear();
-        Log("适配计划 · " + distro + " · " + profile);
-        await RefreshPlan(distro, path, profile);
-        if (packagePlan == null) return;
-        if (packagePlan.Present.Length > 0) Log("已满足，跳过 · " + string.Join("、", packagePlan.Present));
-        if (packagePlan.Manual.Length > 0) Log("请手动补齐 · " + string.Join("、", packagePlan.Manual));
-        if (packagePlan.Command == null) Log("没有可应用的包管理变更。");
         else
         {
-            Log("目标发行版 · " + distro + " · 需要 sudo");
-            Log("准备执行 · " + packagePlan.Command);
+            await RecordProjectOperation(report, distro.Name, linuxPath, profile, operation);
+            if ((operation == "build" ? report.Build : report.Test)?.Passed != true) ShowLog(true);
         }
+    }
+
+    private async Task RefreshPlan(string distro, string linuxPath, string profile)
+    {
+        packagePlan = null;
+        await RecordProjectOperation(report, distro, linuxPath, profile, "probe");
+        if (report.Probe.tools?.Count > 0)
+        {
+            packagePlan = PackagePlan.From(Verified(Current())?.DistroId, report.Probe.tools);
+            UpdateWslToolPlugins(report.Probe.graphics?.tools);
+            UpdateWslToolPlugins(report.Probe.tools);
+        }
+        RenderReport();
+        RenderPlugins();
+    }
+
+    private async Task OpenProjectDependencies()
+    {
+        pluginFilter.SelectedIndex = 1;
+        ShowPage(2);
+        if (report.Probe == null) await RunProject("probe");
     }
 
     private async Task ApplyPlan()
@@ -737,27 +681,32 @@ internal sealed class Manager : Form
         var approved = packagePlan?.Command;
         var distro = Current().Name;
         var path = ProjectPath();
-        if (approved == null || !(profiles.SelectedItem is string profile)) throw new InvalidOperationException("请先生成适配计划。");
-        await RefreshPlan(distro, path, profile);
+        if (approved == null || !(profiles.SelectedItem is string profile)) return;
+        var linuxPath = await Wsl.LinuxPath(distro, path);
+        await RefreshPlan(distro, linuxPath, profile);
         if (packagePlan?.Command != approved)
         {
-            packagePlan = null;
-            Log("环境已变化，请重新生成适配计划。");
+            Log("环境已变化，已更新缺失依赖。");
+            ShowLog(true);
             return;
         }
         if (!Confirm("在 " + distro + " 中执行以下命令？\n\n" + approved)) return;
-        var approvedPlan = packagePlan;
-        report = new ProjectReport { AppliedPackages = packagePlan.Install };
-        packagePlan = null;
-        report.PackageSteps = await approvedPlan.Execute(arguments => RunPackageProcess(distro, arguments));
-        report.PackageExitCode = report.PackageSteps.LastOrDefault(step => step.status != "skipped")?.exit_code;
-        foreach (var step in report.PackageSteps)
-            Log(step.step + " · " + step.status + (step.exit_code.HasValue ? " · 退出码 " + step.exit_code.Value : ""));
-        await RefreshPlan(distro, path, profile);
+        await ExecutePackagePlan(distro, packagePlan, true);
+        await RefreshPlan(distro, linuxPath, profile);
         report.PendingPackages = packagePlan?.Install;
-        Log(packagePlan == null ? "复检未取得软件包状态。" :
-            packagePlan.Command == null ? "已完成复检。" : "仍有待处理的软件包，请重新查看适配计划。");
-        packagePlan = null;
+    }
+
+    private async Task ExecutePackagePlan(string distro, PackagePlan plan, bool record)
+    {
+        var receipts = await plan.Execute(arguments => RunPackageProcess(distro, arguments));
+        if (record)
+        {
+            report = new ProjectReport { AppliedPackages = plan.Install, PackageSteps = receipts,
+                PackageExitCode = receipts.LastOrDefault(step => step.status != "skipped")?.exit_code };
+        }
+        foreach (var step in receipts)
+            Log(step.step + " · " + step.status + (step.exit_code.HasValue ? " · 退出码 " + step.exit_code.Value : ""));
+        ShowLog(true);
     }
 
     private Task ExportReport()
@@ -834,19 +783,23 @@ internal sealed class Manager : Form
         var selected = distros.SelectedItems.Count == 0 ? null : Current();
         var check = selected == null ? null : Verified(selected);
         var ready = CanAdapt();
-        if (!ready && stages.SelectedIndex == 1) stages.SelectedIndex = 0;
-        probeButton.Enabled = buildButton.Enabled = testButton.Enabled = !busy && ready && profiles.SelectedItem != null;
-        planButton.Enabled = probeButton.Enabled;
-        applyButton.Enabled = planButton.Enabled && packagePlan?.Command != null;
+        var project = !busy && ready && profiles.SelectedItem != null;
+        targetLabel.Text = selected == null ? "目标环境  ·  未选择 WSL 发行版" :
+            "目标环境  ·  " + selected.Name + "  ·  WSL " + selected.Version + "  ·  " + (ready ? "环境已检查" : "待完成检查");
+        distroTerminal.Enabled = distroStop.Enabled = !busy && selected != null;
+        distroDefault.Enabled = !busy && selected != null && !selected.Default;
+        projectNext.Enabled = !busy && ready;
+        probeButton.Enabled = buildButton.Enabled = testButton.Enabled = runAllButton.Enabled = project;
+        browseDependencies.Enabled = project && report.Probe?.tools?.Any(tool => !tool.Value) == true;
         localAiButton.Enabled = !busy && ready;
-        exportButton.Enabled = probeButton.Enabled;
+        exportButton.Enabled = project && (report.Probe != null || report.LocalAi != null || report.Codex != null);
         toolsButton.Enabled = !busy && check != null && !check.BasicToolsReady && Workstation.ToolInstallCommand(check.DistroId) != null;
-        if (selected == null) checkStatus.Text = "先检查 Windows 的 WSL 状态。需要新系统时，在左侧选择「安装发行版」。";
-        else if (check == null) checkStatus.Text = "当前选中 " + selected.Name + "。先检查 WSL 版本及发行版内的工具。";
-        else if (check.Version != 2) checkStatus.Text = selected.Name + " 使用 WSL 1。项目适配需要 WSL 2。";
-        else if (!check.PythonReady) checkStatus.Text = selected.Name + " 的 Codex 适配需要 Python 3.11 或更新版本。";
-        else if (!check.BasicToolsReady) checkStatus.Text = selected.Name + " 已检查。可补齐基础工具，或使用项目已有的工具链。";
-        else checkStatus.Text = selected.Name + " 已完成初始检查。可前往「项目与 AI 适配」。";
+        if (selected == null) checkStatus.Text = "选择一个发行版开始，或从上方安装新发行版。";
+        else if (check == null) checkStatus.Text = "检查 " + selected.Name + " 的版本、Python 和开发工具。";
+        else if (check.Version != 2) checkStatus.Text = selected.Name + " 使用 WSL 1。项目操作需要 WSL 2。";
+        else if (!check.PythonReady) checkStatus.Text = "项目操作需要 Python 3.11 或更新版本。";
+        else checkStatus.Text = "环境已检查，可打开项目工作区。";
+        wslSummary.Text = check?.Summary ?? "检查完成后在这里查看摘要，详细输出可在操作日志中展开。";
         RenderReport();
         UpdatePluginActions();
     }
@@ -864,18 +817,26 @@ internal sealed class Manager : Form
         if (statusText.Length > 0) Log(statusText);
         if (distro == null)
         {
-            Log("选择一个已安装的发行版继续。也可以从左侧安装新发行版。");
+            Log("选择一个已安装的发行版继续。也可以从列表上方安装新发行版。");
+            ShowLog(true);
             return;
         }
         Log(distro.Name + "  ·  WSL " + distro.Version);
-        var inventory = (await Wsl.InDistro(distro.Name, "sh", "-c", Workstation.Inventory)).RequireSuccess();
+        var names = plugins.SelectMany(plugin => plugin.Commands).ToArray();
+        var inventory = (await Wsl.InDistro(distro.Name,
+            new[] { "sh", "-c", Workstation.Inventory, "check-environment" }.Concat(names).ToArray())).RequireSuccess();
         Log(inventory);
         var lines = inventory.Split('\n').Select(line => line.Trim()).ToArray();
+        UpdateWslToolPlugins(names.ToDictionary(name => name, name => lines.Contains(name + " available"), StringComparer.Ordinal));
+        RenderPlugins();
         var python = await Wsl.InDistro(distro.Name, "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 11))");
+        var basic = new[] { "python3", "git", "make", "g++" }.All(tool => lines.Contains(tool + " available"));
         checks[distro.Name] = new EnvironmentCheck { Version = distro.Version,
             DistroId = lines.FirstOrDefault(line => line.StartsWith("distro=", StringComparison.Ordinal))?.Substring(7),
             PythonReady = python.ExitCode == 0, OllamaReady = lines.Contains("ollama available"),
-            BasicToolsReady = new[] { "python3", "git", "make", "g++" }.All(tool => lines.Contains(tool + " available")) };
+            BasicToolsReady = basic, Summary = "基础工具：" + (basic ? "齐全" : "有缺项") +
+                "　·　WSLg：" + (lines.Contains("WSLg: available") ? "已检测" : "未发现") +
+                "　·　GPU：" + (lines.Contains("GPU device: available") ? "已检测" : "未发现") };
     }
 
     private async Task InstallTools()
@@ -916,14 +877,31 @@ internal sealed class Manager : Form
         var entries = Wsl.ParseList(listing.Output);
         var installed = new HashSet<string>(entries.Select(distro => distro.Name), StringComparer.OrdinalIgnoreCase);
         foreach (var name in checks.Keys.Where(name => !installed.Contains(name)).ToArray()) checks.Remove(name);
-        distros.Items.Clear();
-        foreach (var distro in entries)
+        refreshingDistros = true;
+        distros.BeginUpdate();
+        try
         {
-            var row = new ListViewItem(new[] { distro.Name + (distro.Default ? "  ★" : ""), distro.State, "WSL " + distro.Version }) { Tag = distro };
-            distros.Items.Add(row);
-            if (selected == null ? distro.Default : selected == distro.Name) row.Selected = true;
+            distros.Items.Clear();
+            foreach (var distro in entries)
+            {
+                var row = new ListViewItem(new[] { distro.Name + (distro.Default ? "  ★" : ""),
+                    distro.State == "Running" ? "运行中" : distro.State == "Stopped" ? "已停止" : distro.State,
+                    "WSL " + distro.Version }) { Tag = distro };
+                distros.Items.Add(row);
+                if (selected == null ? distro.Default : selected == distro.Name) row.Selected = true;
+            }
+            if (distros.SelectedItems.Count == 0 && distros.Items.Count > 0) distros.Items[0].Selected = true;
         }
-        if (distros.SelectedItems.Count == 0 && distros.Items.Count > 0) distros.Items[0].Selected = true;
+        finally
+        {
+            distros.EndUpdate();
+            refreshingDistros = false;
+        }
+        if (selected == null || distros.SelectedItems.Count == 0 || Current().Name != selected || Verified(Current()) == null)
+        {
+            ResetWslPlugins();
+            ResetReport();
+        }
         Log("已发现 " + entries.Length + " 个发行版。\n");
     }
 
@@ -1010,7 +988,7 @@ internal sealed class Manager : Form
         {
             var row = distros.Items.Cast<ListViewItem>().FirstOrDefault(item => ((Distro)item.Tag).Name.Equals(installed, StringComparison.OrdinalIgnoreCase));
             if (row != null) { row.Selected = true; row.EnsureVisible(); }
-            stages.SelectedIndex = 0;
+            ShowPage(0);
         }
     }
 
@@ -1078,17 +1056,6 @@ internal sealed class Manager : Form
         var linux = await Wsl.LinuxPath(distro.Name, path);
         (await Wsl.Run("-d", distro.Name, "--cd", linux, "--exec", "code", ".")).RequireSuccess();
         Log("已请求 VS Code 打开 WSL 项目。");
-    }
-
-    private Task InstallManager()
-    {
-        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ProjectFoundation", "WorkstationManager");
-        if (!Confirm("将管理器安装到当前用户，并创建开始菜单快捷方式？\n" + directory)) return Task.CompletedTask;
-        var programs = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-        Workstation.Install(AppDirectory, directory, programs, workspace.Text);
-        Log("已安装，可以从开始菜单打开「开发工作站管理器」。");
-        return Task.CompletedTask;
     }
 
     private static string FindProject()
